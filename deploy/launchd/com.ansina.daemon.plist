@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template, not a loadable plist: scripts/install-service.sh substitutes every
+  @PLACEHOLDER@ at install time (nothing host- or user-specific lives in the repo).
+  See docs/service.md.
+
+  Every path here must be persistent: macOS clears /tmp at boot.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ansina.daemon</string>
+
+    <key>UserName</key>
+    <string>@SERVICE_USER@</string>
+
+    <key>WorkingDirectory</key>
+    <string>@DEPLOY_DIR@</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@UV_BIN@</string>
+        <string>run</string>
+        <string>--extra</string>
+        <string>mlx</string>
+        <string>ansina</string>
+        <string>--dev</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>@LOG_DIR@/ansina.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG_DIR@/ansina.err.log</string>
+
+    <!--
+      Ansina reads only its own process environment. Add secrets here as
+      <key>NAME</key><string>value</string> pairs, e.g. ANSINA_BRAIN_API_KEY.
+      A plist holding secrets must stay root-owned 0600 (the install script
+      enforces this). Changing a value means restarting the service.
+      HOME and PATH are required: a LaunchDaemon starts with neither.
+    -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>@HOME_DIR@</string>
+        <key>PATH</key>
+        <string>@PATH_VALUE@</string>
+    </dict>
+</dict>
+</plist>

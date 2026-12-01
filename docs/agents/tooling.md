@@ -9,6 +9,7 @@ Current state only. Everything here is dev workflow; none of it ships in the dae
   - `heart-bench` (`ARGS=` forwarded; Mac-only MLX), `heart-bench-sync`, `heart-bench-publish` (uploads to the bucket; not Mac-only).
   - `remote-heart` / `-tail` / `-attach`: remote bench driver. `remote-heart-journal-smoke` (+`-tail`/`-attach`). `remote-heart-soak-start|status|fetch|tail|attach|stop`: multi-hour soak, separate invocations because it can't block one `make`.
   - `vector-validate` (needs `vector`), `dev-mode-smoke` (needs `vector` + real bucket creds; runs on any Linux/Mac host), `remote-dev-mode` (+`-tail`/`-attach`).
+  - `service-status` (read-only: launchd state + `/healthz` + `/readyz`; needs launchd).
   - `opencode-install` (`ARGS='--version <v>'` required, never installs "latest"), `opencode-smoke`, `remote-opencode` (+`-tail`/`-attach`).
 
 ## `scripts/` (shell + helper Python; not pytest-collected or mypy-checked, but ruff-clean)
@@ -16,6 +17,7 @@ Current state only. Everything here is dev workflow; none of it ships in the dae
 - Local/remote pairs (same shape: local driver force-syncs a **pushed** branch to the bench host, launches in tmux, polls a `.exit` sentinel, scp's results back with never-overwrite auto-suffixing): `remote-heart.sh`/`remote-heart-run.sh`, `heart-journal-smoke.sh`/`-run.sh`, `heart-soak.sh`/`-run.sh` (optional fault schedule as 2nd positional arg), `remote-dev-mode.sh`/`-run.sh`, `remote-opencode.sh`/`-run.sh` (the last two just wrap one `make` target remotely).
 - Remote config comes from a gitignored `.envrc` the scripts read but never write (host from `ANSINA_REMOTE_HOST`, etc.). `remote-heart-run.sh` sources the host's `.envrc` because tmux spawns through the server's environment.
 - Verifiers: `heart_soak_report.py` (renders soak report, fault-injection scoring), `heart_journal_smoke_verify.py`, `heart_log.py` (shared JSON-log parsing), `dev_mode_verify.py` (reads uploaded objects back from the bucket, never trusts Vector's exit code), `opencode_smoke_verify.py`. `dev-mode-smoke.sh` uploads under an isolated `_devmode-smoke/<host>-<utc-ts>/` prefix.
+- `install-service.sh` is human-run with sudo, never behind `make`: renders `deploy/launchd/com.ansina.daemon.plist` (placeholders `@X@`, nothing host-specific committed), installs root:wheel 0600, idempotent. Secrets are never in the template. User docs: `docs/service.md`.
 - `opencode-install.sh` calls `https://opencode.ai/v2/install` (the bare `/install` serves v1).
 - Auto-suffixing of reports (`-2`, `-3`) means a report is never silently overwritten.
 

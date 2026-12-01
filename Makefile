@@ -207,6 +207,18 @@ remote-opencode-tail: ## Tail the current/last remote opencode smoke run's log
 remote-opencode-attach: ## Attach to the live opencode smoke tmux session on the remote host (interactive)
 	scripts/remote-opencode.sh attach
 
+# Issue #83: launchd service on the Mac Mini. `scripts/install-service.sh` is
+# human-run with sudo (never from here); this target only reads state. Needs a real
+# launchd and a running daemon, so it stays out of `check`/`check-all`.
+ANSINA_URL ?= http://127.0.0.1:8000
+
+.PHONY: service-status
+service-status: ## [Mac Mini] Show the launchd job state and call /healthz + /readyz (ANSINA_URL to override)
+	@launchctl print system/com.ansina.daemon 2>&1 | grep -E '^\s*(state|pid|runs|last exit code) =' || echo "launchd: com.ansina.daemon not loaded (or needs sudo to inspect)"
+	@echo "--- $(ANSINA_URL)/healthz"; curl -fsS --max-time 5 "$(ANSINA_URL)/healthz" || echo "healthz: unreachable"
+	@echo; echo "--- $(ANSINA_URL)/readyz"; curl -sS --max-time 5 "$(ANSINA_URL)/readyz" || echo "readyz: unreachable"
+	@echo
+
 .PHONY: check
 check: lint format-check typecheck test ## Run everything the daemon's CI `check` job runs
 
