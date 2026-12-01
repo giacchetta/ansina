@@ -1,0 +1,25 @@
+# Control surface (`tui/`)
+
+Current state only. `ansina-tui` is the only operator UI Ansina will ever have (no internal WebUI, permanently). A standalone project with its own `pyproject.toml`/`uv.lock`/`.venv`/CI job that **never imports `ansina`** (pinned by `tests/unit/test_isolation.py`: no `ansina*` module in `sys.modules` after a CLI run). It reaches the daemon over HTTP only. Deps: Typer, httpx, Textual, rich. Entry: `ansina-tui` / `python -m ansina_tui` -> `ansina_tui.main:app`.
+
+## Dispatch rule (`main.py`)
+Root `@app.callback(invoke_without_command=True)`: bare invocation on a TTY launches the Textual TUI; any argument (subcommand, `--help`, `--version`) is the CLI; bare on a non-TTY prints help to **stderr** and exits 2. `clihelp.print_help_to_stderr()` swaps `sys.stdout` for the call (Typer's rich help prints to stdout otherwise); reused for bare `auth`/`auth token`. Global options are root-level (`--host/-H`, `--json`, `--verbose`, `--version`, `--refresh` [validated >0 only on TUI launch]), resolved into a frozen `context.AppContext`.
+
+## Core modules
+- `exits.py`: `ExitCode` is the sole exit-code table: 0 ok, 1 request failed, 2 usage/local config, 3 not authenticated, 4 forbidden/sudo required, 5 host unreachable, 6 daemon not ready, 7 daemon not healthy. `/healthz` is checked before `/readyz` (unhealthy -> 7, never 6).
+- `config.py`: XDG store (`$XDG_CONFIG_HOME/ansina` else `~/.config/ansina`): `config.toml` (`default_host`) and `hosts.toml` (per-host `token`, `token_id`, `username`, `roles`, `sudo_token`, `sudo_expires_at`), written with `0o600` and refused on read if group/other-readable. Hand-rolled `_dump_toml` (3.14 `tomllib` is read-only; no writer dependency). `ANSINA_TOKEN`/`ANSINA_HOST` are resolved separately and never written back.
+- `client.py`: `ApiClient` over `httpx.Client`: bearer auth, `X-Sudo-Token` only while unexpired (`parse_expiry`, injectable clock), captures `X-Request-Id`; `httpx.TransportError` -> `HostUnreachableError` (5). `ApiResponse` has `text` and `headers`; `request()` takes `content=` and `headers=`. `Authorization`/`X-Sudo-Token` are set by assignment **after** merging caller headers, so `-H` can't override them; `RESERVED_HEADERS` is exported for warnings.
+- `problems.py`: parses `application/problem+json` into `ApiProblem`; carries a hand-copied (not imported) table of recognized `ansina.*` codes to messages. Add a code here when the daemon adds one a user will hit.
+- `output.py`: `Emitter`. With `--json`, stdout carries JSON and nothing else (plain `sys.stdout.write`, never rich); diagnostics go to stderr; `debug()` only under `--verbose` (never secrets); `warn()`, `table()`, `body()` (verbatim body, not `Emitter.json`, which re-serializes sorted).
+- `session.py`: `Session`, `resolve_session()` (precedence `--host`/`ANSINA_HOST`/`ANSINA_TOKEN`; scrubs an expired sudo grant in memory only), `build_client()` (single `ApiClient` construction point and the test seam `patch_transport`), `save_entry()/remove_entry()`, `sudo_state()`.
+- `secret_input.py`: `read_token/read_password/read_totp_code` ("never argv": `--with-token` or piped stdin, else hidden prompt; resolve `sys.stdin` inside the function body, never as a default argument). Pinned by `tests/unit/test_argv_safety.py`.
+- `failures.py`: `report()` renders non-2xx (recognized message, request id under `--verbose`, `Retry-After` from the problem body).
+
+## Commands
+- `status` (works with no token; `/healthz` -> `/readyz` -> `/version`, 401 on version degrades to "unknown").
+- `auth`: `login`, `logout`, `status` (live `GET /auth/me`), `sudo` (`--factor password|totp`, `--revoke`, `--status`; factor resolved from `GET /auth/me` `step_up_factors`; client-side factor table mirrors daemon verifier names), `token mint|list|revoke` (over `/auth/me/tokens`; warns on revoking the in-use `token_id`), `totp enroll|status|disable`. `commands/auth/common.py` holds shared `require_credential()`.
+- `api [-X METHOD] <path>`: raw REST wrapper reaching any route with no allow-list. `-f key=value` (string values) or `--input file|-` (mutually exclusive); method defaults GET, or POST when a body is given; pretty JSON on a TTY, raw under `--json` or piped; `-i` includes status/headers. Never blocks for input (CI/CD surface), so a sensitive route without a sudo grant fails fast (exit 4).
+- Dedicated subcommands for roles/users/groups/role-mappings/OIDC are deliberately absent; use `api`. Step-up is the exception since it needs local state.
+
+## TUI shell
+`daemon_state.py` (pure, synchronous, **never-raising** `fetch_overview(app_context, env=...)` returning an `OverviewSnapshot` with per-section `Panel`s; a raise inside a Textual `@work` would crash the app). `ui/tabs.py` `RefreshableTab` (`TAB_ID`, `TAB_TITLE`, `request_refresh()`; `AnsinaTuiApp.TABS` is a tuple, so a new tab is an append). `ui/overview.py` `OverviewTab` (one `@work(exclusive=True, group="overview")` worker, updates widgets in place, sets `App.sub_title`). `CSS_PATH` is an absolute path. Read-only: no mutating action in the TUI.

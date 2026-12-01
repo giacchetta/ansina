@@ -1,0 +1,34 @@
+# Tooling, scripts, CI, tests
+
+Current state only. Everything here is dev workflow; none of it ships in the daemon.
+
+## Makefile (bootstraps `uv` if missing)
+- Daemon: `sync lint format typecheck test check clean`. `check` mirrors the CI `check` job exactly.
+- TUI: `tui-sync tui-lint tui-format tui-typecheck tui-test tui-check`. `check-all` runs both.
+- Excluded from `check`/`check-all` (need real hardware, a real binary, or real network writes):
+  - `heart-bench` (`ARGS=` forwarded; Mac-only MLX), `heart-bench-sync`, `heart-bench-publish` (uploads to the bucket; not Mac-only).
+  - `remote-heart` / `-tail` / `-attach`: remote bench driver. `remote-heart-journal-smoke` (+`-tail`/`-attach`). `remote-heart-soak-start|status|fetch|tail|attach|stop`: multi-hour soak, separate invocations because it can't block one `make`.
+  - `vector-validate` (needs `vector`), `dev-mode-smoke` (needs `vector` + real bucket creds; runs on any Linux/Mac host), `remote-dev-mode` (+`-tail`/`-attach`).
+  - `opencode-install` (`ARGS='--version <v>'` required, never installs "latest"), `opencode-smoke`, `remote-opencode` (+`-tail`/`-attach`).
+
+## `scripts/` (shell + helper Python; not pytest-collected or mypy-checked, but ruff-clean)
+- Every ssh/pipe/`tmux new-session -d` command string lives in a script behind one plain `make` target, never typed ad hoc (auto-mode classifier blocks hand-typed shapes).
+- Local/remote pairs (same shape: local driver force-syncs a **pushed** branch to the bench host, launches in tmux, polls a `.exit` sentinel, scp's results back with never-overwrite auto-suffixing): `remote-heart.sh`/`remote-heart-run.sh`, `heart-journal-smoke.sh`/`-run.sh`, `heart-soak.sh`/`-run.sh` (optional fault schedule as 2nd positional arg), `remote-dev-mode.sh`/`-run.sh`, `remote-opencode.sh`/`-run.sh` (the last two just wrap one `make` target remotely).
+- Remote config comes from a gitignored `.envrc` the scripts read but never write (host from `ANSINA_REMOTE_HOST`, etc.). `remote-heart-run.sh` sources the host's `.envrc` because tmux spawns through the server's environment.
+- Verifiers: `heart_soak_report.py` (renders soak report, fault-injection scoring), `heart_journal_smoke_verify.py`, `heart_log.py` (shared JSON-log parsing), `dev_mode_verify.py` (reads uploaded objects back from the bucket, never trusts Vector's exit code), `opencode_smoke_verify.py`. `dev-mode-smoke.sh` uploads under an isolated `_devmode-smoke/<host>-<utc-ts>/` prefix.
+- `opencode-install.sh` calls `https://opencode.ai/v2/install` (the bare `/install` serves v1).
+- Auto-suffixing of reports (`-2`, `-3`) means a report is never silently overwritten.
+
+## CI (`.github/workflows/ci.yml`)
+- `check` (ruff, ruff format, `mypy --strict`, `pytest tests/unit`) then `e2e` (`needs: check`), on `ubuntu-24.04` x `macos-26` (arm64 leg required), Python 3.14 via `uv sync --locked --all-groups`.
+- `tui` job: same checks for `tui/` against `tui/uv.lock`, no `needs:`.
+- `.pre-commit-config.yaml` runs the same checks through `uv run`; never pin a tool separately there. `tui-*` hooks use `--project tui` (file-driven ruff) or `--directory tui` (mypy/pytest with `pass_filenames: false`).
+- `post-on-merge.yml`: thin caller into a reusable workflow in `giacchetta/giacchetta.github.io` (blog generation); this repo only owns the trigger and `merged == true` gate.
+- `.githooks/post-merge` runs `sync.sh`, which re-pulls the gitignored `.agents/` from `giacchetta/lead-agentic-ai-coding`.
+
+## Tests
+- `tests/unit/` mirrors `src/ansina/` 1:1 (one test module per source module); coverage `fail_under = 100`. `tui/tests/unit/` the same for `src/ansina_tui` at 100%.
+- `tests/e2e/`: black-box, launches `python -m ansina` as a subprocess, `--no-cov`. `tests/e2e/fixtures/fake_opencode.py` stands in for the real binary (answers `--version`, `debug config`, `run --format json`; rejects unknown flags like the real CLI).
+- Shared helpers are `conftest.py` **fixtures**, not importable modules (`tests/` has no `__init__.py`, `--import-mode=importlib`).
+- Real-binary / real-hardware / real-bucket behavior is verified by the hand-run `make` targets above, not CI.
+- Heart bench reports and soak output are gitignored (`docs/heart/bench/`, `docs/heart/soak/`).
