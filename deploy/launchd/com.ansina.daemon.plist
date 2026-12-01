@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Template, not a loadable plist: scripts/install-service.sh substitutes every
-  @PLACEHOLDER@ at install time (nothing host- or user-specific lives in the repo).
+  Template, not a loadable plist: scripts/install-service.sh substitutes the
+  at-sign tokens below at install time (nothing host- or user-specific lives in the repo).
   See docs/service.md.
 
   Every path here must be persistent: macOS clears /tmp at boot.
