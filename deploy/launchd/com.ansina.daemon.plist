@@ -20,12 +20,9 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>@UV_BIN@</string>
-        <string>run</string>
-        <string>--extra</string>
-        <string>mlx</string>
-        <string>ansina</string>
-        <string>--dev</string>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>set -a; . ./.env; set +a; exec @UV_BIN@ run --extra mlx ansina --dev</string>
     </array>
 
     <key>RunAtLoad</key>
@@ -40,10 +37,10 @@
     <string>@LOG_DIR@/ansina.err.log</string>
 
     <!--
-      Ansina reads only its own process environment. Add secrets here as
-      <key>NAME</key><string>value</string> pairs, e.g. ANSINA_BRAIN__API_KEY.
-      A plist holding secrets must stay root-owned 0600 (the install script
-      enforces this). Changing a value means restarting the service.
+      Ansina reads only its own process environment. The shell above exports every
+      variable in .env (in WorkingDirectory, gitignored, mode 0600) and then execs
+      Ansina, so secrets live there and never in this file. Changing .env means
+      restarting the service, not reinstalling it.
       HOME and PATH are required: a LaunchDaemon starts with neither.
     -->
     <key>EnvironmentVariables</key>

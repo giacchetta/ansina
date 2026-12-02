@@ -44,9 +44,12 @@ Heart journals but does not yet call the Brain or drive OpenCode.
 
 ## 3. Secrets
 
-The TOML holds no secret values (Ansina refuses a secret in the file). Each secret is an
-environment variable of the **service process**; add them to the launchd plist's
-`EnvironmentVariables` block (root-owned `0600`, see `service.md`):
+The TOML holds no secret values (Ansina refuses a secret in the file). Put them in `.env`
+in the deploy checkout:
+
+```bash
+cp .env.example .env && chmod 600 .env     # then fill in the values
+```
 
 | Variable | Purpose |
 |---|---|
@@ -56,7 +59,11 @@ environment variable of the **service process**; add them to the launchd plist's
 | `ANSINA_SECURITY__ADMIN_USERNAME` / `ANSINA_SECURITY__API_TOKEN` | optional: provision a named Admin on first boot |
 | `ANSINA_SECURITY__ENCRYPTION__KEY` | optional until a user enrolls TOTP |
 
-Generate token-shaped values with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+The service sources `.env` with `/bin/sh`: no `export`, no spaces around `=`, and wrap
+values containing anything but letters, digits or `._-` in single quotes (`$` is expanded
+inside double quotes). Everything that is not a secret (URLs, model ids, bucket, flags)
+belongs in `ansina.toml`. Generate token-shaped values with
+`python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 ## 4. Preflight
 
@@ -72,15 +79,15 @@ and prints a pass/fail per check, the external commands run (`vector validate`,
 component. Exit status is non-zero if either is skipped. Without it a failed check is
 only a logged skip and the service starts with the sidecar or executor missing.
 
-It sees the environment of an `ssh` shell, not the plist. Names are listed set/unset,
-never values. To check the secret-dependent steps, put the same variables in the
-deploy checkout's gitignored `.envrc`, which the check sources if present (it only reads
-it). It judges the commit currently deployed, so `make remote-deploy` first to check a
-newer one.
+It runs the way the service starts: a clean environment (`env -i`) with `HOME`, the
+service `PATH` (so a bare `vector`/`opencode` that only resolves on your interactive
+`PATH` fails here, as it would under launchd), then `.env`. Nothing from your ssh session
+leaks in. Secret names are listed set/unset, never values. It judges the commit currently
+deployed, so `make remote-deploy` first to check a newer one.
 
 ## 5. Start and verify
 
-Install the service (`sudo scripts/install-service.sh`, see `service.md`), then:
+Install the service (`sudo scripts/install-service.sh`, see `service.md`; later changes to `.env` or `ansina.toml` need only a restart), then:
 
 ```bash
 make service-status

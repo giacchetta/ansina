@@ -1,4 +1,7 @@
 .envrc
+
+# Ansina service/CLI environment (secrets). Template: .env.example.
+.env
 .agents
 openclaw-main/
 

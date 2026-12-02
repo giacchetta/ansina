@@ -31,14 +31,16 @@ First-time host setup (Vector and OpenCode pins, the production config template,
 secret names, `make remote-preflight`) is in [`deploy/mac-mini.md`](deploy/mac-mini.md).
 
 - Live config is the gitignored `ansina.toml` in the deploy checkout.
-- Secrets are plain environment variables **of the service process**. Ansina reads only
-  its own environment: no `.envrc`/direnv, no shell-rc sourcing, no env-loading wrapper.
-  How they reach launchd is your choice; the plist ships an `EnvironmentVariables` block
-  (holding only `HOME` and `PATH`) where you can add them.
-- A plist holding secrets must be **root-owned `0600`**. The install script enforces this.
-- There is no hot reload: after changing a variable or `ansina.toml`, restart the service
-  (re-run the install script after editing the template, or
-  `sudo launchctl kickstart -k system/com.ansina.daemon` for a plain restart).
+- Secrets live in a gitignored, `chmod 600` **`.env`** in the deploy checkout (template:
+  `.env.example`). The plist starts Ansina through
+  `/bin/sh -c 'set -a; . ./.env; set +a; exec uv run ...'`, so every variable in `.env`
+  is exported to the process; Ansina itself still reads only its own environment and
+  never opens `.env`. For command-line runs, add `dotenv` to `.envrc` (direnv) to load
+  the same file. `install-service.sh` refuses to install unless `.env` exists, is mode
+  `600` and is owned by the service user. A redeploy never touches it (no `git clean`).
+- Changing `.env` or `ansina.toml` needs only a restart, not a reinstall:
+  `sudo launchctl kickstart -k system/com.ansina.daemon`. Re-run the install script only
+  after editing the plist template.
 
 ## Deploying
 

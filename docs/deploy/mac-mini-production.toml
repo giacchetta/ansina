@@ -6,9 +6,8 @@
 # (which carries the bench/soak evidence behind each value) so one file is the whole
 # profile. Anything not listed here keeps its built-in default.
 #
-# SECRETS ARE NEVER IN THIS FILE. Ansina refuses a secret in the TOML at startup, and
-# the service reads only its own process environment. Set these in the launchd plist's
-# EnvironmentVariables block (docs/service.md), by *name*:
+# SECRETS ARE NEVER IN THIS FILE. Ansina refuses a secret in the TOML at startup. Put
+# them in `.env` next to it (template: .env.example), which the service sources:
 #
 #   ANSINA_TELEMETRY__S3__ACCESS_KEY_ID       bucket credential (required)
 #   ANSINA_TELEMETRY__S3__SECRET_ACCESS_KEY   bucket credential (required)

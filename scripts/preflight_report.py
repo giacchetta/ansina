@@ -4,7 +4,9 @@ a verdict per check, so a skipped sidecar/executor is a visible answer *before* 
 service is (re)started instead of a line in a log.
 
 Run via `scripts/remote-preflight-run.sh` (`make remote-preflight`), never ad hoc: it
-must run from the deploy checkout, with the environment the service would have.
+must run from the deploy checkout, under `env -i` with only what the service gets
+(HOME, PATH and the variables in `.env`), so what it reports is what the service would
+do. Run by hand in a normal shell it reports on that shell's environment instead.
 
 Three parts, all read-only (no network, no bucket write; the only side effects are
 the directories `preflight()` itself creates, which the service creates on boot too):
@@ -193,8 +195,8 @@ def main() -> int:
     print(f"Vector:   {'PASS' if vector_ok else 'FAIL'}")
     print(f"OpenCode: {'PASS' if opencode_ok else 'FAIL'}")
     if not env_ok:
-        print("Note: required secrets above are UNSET in this shell; the service reads")
-        print("      its own plist environment, which this report cannot see.")
+        print("Required secret(s) above are UNSET: the service would not get them.")
+        print("Add them to .env in the deploy checkout, then restart the service.")
     return 0 if vector_ok and opencode_ok else 1
 
 

@@ -61,6 +61,13 @@ for value in "$SERVICE_USER" "$REPO" "$UV_BIN" "$LOG_DIR" "$HOME_DIR" "$PATH_VAL
     esac
 done
 
+# The plist's wrapper sources $REPO/.env (secrets); the service cannot start without it,
+# and it must not be readable by other users.
+[ -f "$REPO/.env" ] || fail "$REPO/.env not found — create it from .env.example first"
+env_mode="$(stat -f '%Lp' "$REPO/.env")"
+[ "$env_mode" = "600" ] || fail "$REPO/.env must be mode 600 (is $env_mode): chmod 600 $REPO/.env"
+[ "$(stat -f '%Su' "$REPO/.env")" = "$SERVICE_USER" ] || fail "$REPO/.env must be owned by $SERVICE_USER"
+
 RENDERED="$(mktemp)"
 trap 'rm -f "$RENDERED"' EXIT
 sed \
