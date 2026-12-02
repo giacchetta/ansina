@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template, not a loadable plist: scripts/install-service.sh substitutes the
+  at-sign tokens below at install time (nothing host- or user-specific lives in the repo).
+  See docs/service.md.
+
+  Every path here must be persistent: macOS clears /tmp at boot.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ansina.daemon</string>
+
+    <key>UserName</key>
+    <string>@SERVICE_USER@</string>
+
+    <key>WorkingDirectory</key>
+    <string>@DEPLOY_DIR@</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>set -a; . ./.env; set +a; exec @UV_BIN@ run --extra mlx ansina --dev</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>@LOG_DIR@/ansina.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG_DIR@/ansina.err.log</string>
+
+    <!--
+      Ansina reads only its own process environment. The shell above exports every
+      variable in .env (in WorkingDirectory, gitignored, mode 0600) and then execs
+      Ansina, so secrets live there and never in this file. Changing .env means
+      restarting the service, not reinstalling it.
+      HOME and PATH are required: a LaunchDaemon starts with neither.
+    -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>@HOME_DIR@</string>
+        <key>PATH</key>
+        <string>@PATH_VALUE@</string>
+    </dict>
+</dict>
+</plist>

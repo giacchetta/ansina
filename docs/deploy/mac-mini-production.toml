@@ -1,0 +1,115 @@
+# Ansina production profile for the Mac Mini (Apple M4, 16 GB), run as the launchd
+# service described in docs/service.md. Install steps: docs/deploy/mac-mini.md.
+#
+# Copy this to `ansina.toml` in the deploy checkout (gitignored) and replace every
+# CHANGE_ME. It is self-contained: the [heart] block repeats docs/heart/mac-mini-m4.toml
+# (which carries the bench/soak evidence behind each value) so one file is the whole
+# profile. Anything not listed here keeps its built-in default.
+#
+# SECRETS ARE NEVER IN THIS FILE. Ansina refuses a secret in the TOML at startup. Put
+# them in `.env` next to it (template: .env.example), which the service sources:
+#
+#   ANSINA_TELEMETRY__S3__ACCESS_KEY_ID       bucket credential (required)
+#   ANSINA_TELEMETRY__S3__SECRET_ACCESS_KEY   bucket credential (required)
+#   ANSINA_BRAIN__API_KEY                     LiteLLM proxy key for [brain] (>= 16 chars)
+#   ANSINA_OPENCODE__PROVIDER_API_KEY         LiteLLM key OpenCode's own model uses
+#   ANSINA_SECURITY__ADMIN_USERNAME           optional: provision a named Admin once
+#   ANSINA_SECURITY__API_TOKEN                optional: that Admin's token (32+ chars)
+#   ANSINA_SECURITY__ENCRYPTION__KEY          optional until a user enrolls TOTP
+#
+# Absolute paths are deliberate below: the service's PATH is only `uv`'s directory plus
+# the system dirs, so a bare `vector`/`opencode` would not resolve under launchd.
+
+[server]
+# Loopback only. `make remote-deploy`/`make service-status` probe it from the host itself.
+host = "127.0.0.1"
+port = 8000
+
+[logging]
+level = "INFO"
+
+[database]
+# Outside the checkout so a redeploy can never touch it. WAL creates `-wal`/`-shm`
+# siblings next to it; move all three together.
+path = "~/.local/state/ansina/ansina.db"
+
+# --- Heart -------------------------------------------------------------------------
+[heart]
+enabled = true
+runtime = "auto"
+model_repo = "mlx-community/gemma-4-e2b-it-4bit"
+cache_dir = "~/.cache/ansina/models"
+context_tokens = 8192
+max_output_tokens = 512
+apply_chat_template = true
+
+[heart.tick]
+enabled = true
+# The cadence the bench latency gate and the 8-hour soak were measured against.
+interval_seconds = 30.0
+jitter_seconds = 3.0
+max_consecutive_failures = 5
+overrun_ratio = 0.8
+auto_pause_enabled = true
+# Both stay off until M13: the Heart journals only, it neither calls the Brain nor
+# drives OpenCode.
+escalate_to_brain = false
+opencode_interventions = false
+
+[heart.journal]
+max_entries = 2000
+retention_days = 14
+recent_entries = 5
+
+# --- Brain: the LiteLLM proxy ------------------------------------------------------
+# Any OpenAI-compatible endpoint. Key: ANSINA_BRAIN__API_KEY.
+[brain]
+enabled = true
+base_url = "https://CHANGE_ME/v1"
+model = "CHANGE_ME"
+timeout_seconds = 60.0
+max_output_tokens = 2048
+max_retries = 3
+
+# --- Telemetry: spool + bucket -----------------------------------------------------
+# `ansina --dev` (what the service runs) starts the Vector sidecar, which ships the
+# spool to the bucket. [opencode] requires [telemetry] enabled.
+[telemetry]
+enabled = true
+# Names this deployment in the bucket's `host=<id>/` key segment.
+host_id = "mac-mini-m4"
+# `~` resolves from the service's HOME (set in the plist).
+spool_dir = "~/.local/state/ansina/telemetry"
+sample_interval_seconds = 60
+
+[telemetry.s3]
+enabled = true
+bucket = "CHANGE_ME"
+# Cloudflare R2: https://<account-id>.r2.cloudflarestorage.com
+endpoint_url = "https://CHANGE_ME.r2.cloudflarestorage.com"
+region = "auto"
+key_prefix = "ansina-prod"
+# Credentials: ANSINA_TELEMETRY__S3__ACCESS_KEY_ID / ..._SECRET_ACCESS_KEY (env only).
+
+[dev]
+# Vector must be the 0.45.x pin (later releases are rejected by R2).
+vector_binary = "/Users/CHANGE_ME/.vector/bin/vector"
+# Relative to the service's WorkingDirectory, the deploy checkout.
+vector_config = "deploy/vector.toml"
+
+# --- OpenCode ("Hands") ------------------------------------------------------------
+[opencode]
+enabled = true
+binary = "/Users/CHANGE_ME/.opencode/bin/opencode"
+# Raw prefix of `opencode --version`; v2 prints "opencode v2.<minor>.<patch>". Tighten
+# to the exact release you installed (e.g. "opencode v2.2.1") to pin it.
+required_version_prefix = "opencode v2."
+# Must be outside the ansina checkout (refused at boot otherwise).
+workspace_dir = "~/.local/state/ansina/opencode"
+# OpenCode's own driving model, through the same LiteLLM gateway (separate from
+# [brain]). `model` is "ansina/<litellm-model-id>"; "ansina" is the fixed provider id.
+provider_base_url = "https://CHANGE_ME/v1"
+model = "ansina/CHANGE_ME"
+# Name of the variable *inside OpenCode's child environment* that carries the key;
+# its value comes from ANSINA_OPENCODE__PROVIDER_API_KEY above.
+provider_api_key_env = "LITELLM_API_KEY"

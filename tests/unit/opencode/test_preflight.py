@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 from pathlib import Path
@@ -11,12 +12,37 @@ import ansina.opencode.preflight as preflight_module
 from ansina.config.settings import OpencodeSettings, Settings, TelemetrySettings
 from ansina.opencode.config import render_opencode_config
 from ansina.opencode.preflight import (
+    _configured_rules,
     _find_looser_than_configured,
     _scan_for_ask,
     build_opencode_service,
     preflight,
 )
 from ansina.opencode.runner import OpencodeCliRunner
+
+# A real `opencode debug config` capture (v2.1.4, run exactly as Ansina runs it:
+# rendered default config in `OPENCODE_CONFIG_CONTENT`, isolated `HOME`; only the
+# host path in the `directory` entry scrubbed). Its shape — a list of documents,
+# each with `info.permissions` as an ordered `{action, resource, effect}` rule
+# list — is what `preflight` must parse; see issue #87.
+_REAL_DEBUG_CONFIG: list[Any] = json.loads(
+    (Path(__file__).parent / "fixtures" / "debug_config_v2.json").read_text()
+)
+
+
+def _real_capture() -> list[Any]:
+    return copy.deepcopy(_REAL_DEBUG_CONFIG)
+
+
+def _managed_layer(*rules: dict[str, str]) -> dict[str, Any]:
+    """A synthetic document appended after the real capture — OpenCode reports
+    documents lowest-precedence first, so this is where a managed layer sits.
+    """
+    return {"type": "document", "info": {"permissions": list(rules)}}
+
+
+def _rule(action: str, resource: str, effect: str) -> dict[str, str]:
+    return {"action": action, "resource": resource, "effect": effect}
 
 
 def _settings(
@@ -44,7 +70,7 @@ def _make_runner(
     *,
     version_stdout: str = "1.19.3\n",
     version_returncode: int = 0,
-    debug_config_permission: dict[str, Any] | None = None,
+    debug_config_documents: list[Any] | None = None,
     debug_config_returncode: int = 0,
     debug_config_stdout_override: str | None = None,
 ) -> Any:
@@ -71,10 +97,12 @@ def _make_runner(
         if debug_config_stdout_override is not None:
             stdout = debug_config_stdout_override
         else:
-            permission = (
-                debug_config_permission if debug_config_permission is not None else {}
+            documents = (
+                debug_config_documents
+                if debug_config_documents is not None
+                else _real_capture()
             )
-            stdout = json.dumps({"permission": permission})
+            stdout = json.dumps(documents)
         return subprocess.CompletedProcess(
             args, returncode=debug_config_returncode, stdout=stdout, stderr=""
         )
@@ -145,9 +173,7 @@ def test_preflight_skips_the_version_check_when_prefix_is_empty(
     def _runner(args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         if args[1:] == ["--version"]:
             raise AssertionError("version check should have been skipped")
-        return subprocess.CompletedProcess(
-            args, returncode=0, stdout=json.dumps({"permission": {}}), stderr=""
-        )
+        return subprocess.CompletedProcess(args, returncode=0, stdout="[]", stderr="")
 
     settings = _settings(tmp_path, required_version_prefix="")
 
@@ -299,33 +325,199 @@ def test_preflight_skips_when_the_generated_config_does_not_round_trip(
 # --- preflight: effective-permission assertion ----------------------------------
 
 
+def _preflight_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **runner_kwargs: Any
+) -> Any:
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
+    return preflight(_settings(tmp_path), runner=_make_runner(**runner_kwargs))
+
+
+def test_preflight_passes_the_real_debug_config_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The normal config: a real capture of what OpenCode reports for the
+    default rendered config passes (and so proves the check actually
+    compares like with like — see the next test).
+    """
+    result = _preflight_with(tmp_path, monkeypatch)
+
+    assert result.opencode_path == "/usr/opencode"
+    assert result.skip_reason is None
+
+
+def test_configured_rules_equal_the_real_capture(tmp_path: Path) -> None:
+    """Pins `_configured_rules` (incl. the `bash` -> `shell` rename and the
+    emission order) to what a real v2 binary reports back for the same config,
+    so a drift in either side fails here rather than as a silent no-op check.
+    """
+    reported = [
+        (r["action"], r["resource"], r["effect"])
+        for document in _REAL_DEBUG_CONFIG
+        for r in document.get("info", {}).get("permissions", [])
+    ]
+
+    assert [tuple(r) for r in _configured_rules(_settings(tmp_path))] == reported
+
+
+@pytest.mark.parametrize(
+    ("rule", "expected"),
+    [
+        (_rule("shell", "curl *", "allow"), "shell 'curl *' allowed"),
+        (_rule("webfetch", "*", "allow"), "webfetch '*' allowed"),
+        (_rule("external_directory", "*", "allow"), "external_directory '*' allowed"),
+        (_rule("*", "*", "allow"), "* '*' allowed"),
+        (_rule("shell", "*", "allow"), "shell '*' allowed"),
+    ],
+)
+def test_preflight_refuses_a_loosened_managed_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rule: dict[str, str], expected: str
+) -> None:
+    documents = [*_real_capture(), _managed_layer(rule)]
+
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_documents=documents)
+
+    assert result.opencode_path is None
+    assert result.skip_reason is not None
+    assert "looser than configured" in result.skip_reason
+    assert expected in result.skip_reason
+
+
+def test_preflight_ignores_a_layer_that_only_tightens_or_repeats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    documents = [
+        *_real_capture(),
+        _managed_layer(
+            _rule("read", "*", "deny"),
+            _rule("shell", "ls*", "deny"),
+            _rule("read", "*", "allow"),
+        ),
+    ]
+
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_documents=documents)
+
+    assert result.skip_reason is None
+
+
+def test_preflight_ignores_a_loosening_that_a_later_rule_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Last match wins: a lower layer's `allow` that ours re-denies afterwards
+    is not effective looseness.
+    """
+    documents = [
+        _managed_layer(_rule("webfetch", "*", "allow")),
+        *_real_capture(),
+    ]
+
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_documents=documents)
+
+    assert result.skip_reason is None
+
+
+def test_preflight_refuses_a_literal_ask_in_a_rule_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    documents = [*_real_capture(), _managed_layer(_rule("shell", "git *", "ask"))]
+    ask_index = sum(
+        len(d.get("info", {}).get("permissions", [])) for d in documents[:-1]
+    )
+
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_documents=documents)
+
+    assert result.opencode_path is None
+    assert result.skip_reason is not None
+    assert f"permissions[{ask_index}].effect" in result.skip_reason
+
+
+def test_preflight_refuses_an_ask_even_when_a_later_rule_overrides_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A literal `ask` anywhere is refused, not merely an *effective* one."""
+    documents = [_managed_layer(_rule("read", "*", "ask")), *_real_capture()]
+
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_documents=documents)
+
+    assert result.opencode_path is None
+    assert result.skip_reason is not None
+    assert "permissions[0].effect" in result.skip_reason
+
+
+@pytest.mark.parametrize(
+    "documents",
+    [
+        [],
+        [{"type": "directory", "path": "/x"}],
+        [{"type": "document"}],
+        [{"type": "document", "info": "not-an-object"}],
+        [{"type": "document", "info": {"permissions": {"not": "a list"}}}],
+        [{"type": "document", "info": {"permissions": []}}],
+        ["not-a-document", 3, None],
+    ],
+)
+def test_preflight_skips_only_the_check_when_no_rules_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, documents: list[Any]
+) -> None:
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_documents=documents)
+
+    assert result.opencode_path == "/usr/opencode"
+    assert result.skip_reason is None
+
+
+def test_preflight_still_compares_the_well_formed_rules_beside_malformed_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    documents = [
+        *_real_capture(),
+        _managed_layer(
+            "not-a-rule",  # type: ignore[arg-type]
+            {"action": "shell"},
+            {"action": 1, "resource": "*", "effect": "allow"},  # type: ignore[dict-item]
+            _rule("shell", "curl *", "allow"),
+        ),
+    ]
+
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_documents=documents)
+
+    assert result.opencode_path is None
+    assert result.skip_reason is not None
+    assert "shell 'curl *' allowed" in result.skip_reason
+
+
 def test_preflight_passes_when_debug_config_fails_to_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Best-effort: a failure to even run `opencode debug config` must never
-    fail the whole preflight — it just skips this one extra check.
+    """A failure to even run `opencode debug config` skips just this one check
+    (logged), never the whole preflight.
     """
     monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
 
     def _runner(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         raise OSError("debug config unsupported on this opencode version")
 
-    settings = _settings(tmp_path)
-
-    result = preflight(settings, runner=_runner)
+    result = preflight(_settings(tmp_path), runner=_runner)
 
     assert result.opencode_path == "/usr/opencode"
+    assert result.skip_reason is None
+
+
+def test_preflight_passes_when_debug_config_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
+
+    def _runner(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd="opencode", timeout=30.0)
+
+    result = preflight(_settings(tmp_path), runner=_runner)
+
     assert result.skip_reason is None
 
 
 def test_preflight_passes_when_debug_config_exits_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
-    runner = _make_runner(debug_config_returncode=1)
-    settings = _settings(tmp_path)
-
-    result = preflight(settings, runner=runner)
+    result = _preflight_with(tmp_path, monkeypatch, debug_config_returncode=1)
 
     assert result.skip_reason is None
 
@@ -333,57 +525,26 @@ def test_preflight_passes_when_debug_config_exits_nonzero(
 def test_preflight_passes_when_debug_config_output_is_not_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
-    runner = _make_runner(debug_config_stdout_override="not json at all")
-    settings = _settings(tmp_path)
-
-    result = preflight(settings, runner=runner)
-
-    assert result.skip_reason is None
-
-
-def test_preflight_passes_when_debug_config_has_no_permission_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
-    runner = _make_runner(debug_config_stdout_override=json.dumps({"other": True}))
-    settings = _settings(tmp_path)
-
-    result = preflight(settings, runner=runner)
-
-    assert result.skip_reason is None
-
-
-def test_preflight_detects_an_ask_value_anywhere_in_the_effective_permission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
-    runner = _make_runner(
-        debug_config_permission={"bash": {"git *": "ask"}, "*": "deny"}
+    result = _preflight_with(
+        tmp_path, monkeypatch, debug_config_stdout_override="not json at all"
     )
-    settings = _settings(tmp_path)
 
-    result = preflight(settings, runner=runner)
-
-    assert result.opencode_path is None
-    assert result.skip_reason is not None
-    assert "looser than configured" in result.skip_reason
-    assert "bash.git *" in result.skip_reason
+    assert result.skip_reason is None
 
 
-def test_preflight_detects_a_scalar_value_looser_than_configured(
+def test_preflight_passes_when_debug_config_is_not_a_document_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
-    runner = _make_runner(debug_config_permission={"webfetch": "allow"})
-    settings = _settings(tmp_path)
+    """The shape this check used to (wrongly) assume — one object with a
+    `permission` key — is no longer understood, so it skips (logged).
+    """
+    result = _preflight_with(
+        tmp_path,
+        monkeypatch,
+        debug_config_stdout_override=json.dumps({"permission": {"*": "allow"}}),
+    )
 
-    result = preflight(settings, runner=runner)
-
-    assert result.opencode_path is None
-    assert result.skip_reason is not None
-    assert "looser than configured" in result.skip_reason
-    assert "webfetch" in result.skip_reason
+    assert result.skip_reason is None
 
 
 def test_preflight_passes_every_check_end_to_end(
@@ -410,10 +571,7 @@ def test_preflight_passes_every_check_end_to_end(
                 args, returncode=0, stdout="1.19.3\n", stderr=""
             )
         return subprocess.CompletedProcess(
-            args,
-            returncode=0,
-            stdout=json.dumps({"permission": configured_permission}),
-            stderr="",
+            args, returncode=0, stdout=json.dumps(_real_capture()), stderr=""
         )
 
     result = preflight(settings, runner=_runner)
@@ -441,38 +599,58 @@ def test_scan_for_ask_finds_a_nested_ask_value() -> None:
     assert found == ["bash.git *"]
 
 
+def test_scan_for_ask_recurses_into_lists_at_any_depth() -> None:
+    structure = {
+        "permissions": [
+            {"effect": "allow"},
+            {"effect": "ask"},
+            [{"nested": ["deny", "ask"]}],
+        ]
+    }
+
+    found = _scan_for_ask(structure, "")
+
+    assert found == ["permissions[1].effect", "permissions[2][0].nested[1]"]
+
+
 def test_scan_for_ask_returns_empty_for_a_clean_structure() -> None:
     structure = {"bash": {"*": "deny", "git *": "allow"}, "read": "allow"}
 
     assert _scan_for_ask(structure, "") == []
 
 
-def test_scan_for_ask_ignores_a_non_string_non_dict_leaf_value() -> None:
+def test_scan_for_ask_ignores_a_non_string_non_container_leaf_value() -> None:
     """A real `opencode debug config` dump could carry a non-permission field
-    of any JSON type (bool/int/list/null) nested alongside the permission
-    block — `_scan_for_ask` must skip it rather than raise.
+    of any JSON type (bool/int/null) nested alongside the permission rules —
+    `_scan_for_ask` must skip it rather than raise.
     """
     assert _scan_for_ask(True, "doom_loop") == []
     assert _scan_for_ask(3, "some_count") == []
     assert _scan_for_ask(None, "unset") == []
 
 
-def test_find_looser_than_configured_ignores_a_tightened_scalar(
+def test_find_looser_than_configured_is_empty_for_an_empty_rule_list(
     tmp_path: Path,
 ) -> None:
-    settings = _settings(tmp_path)
-
-    offending = _find_looser_than_configured(settings, {"webfetch": "deny"})
-
-    assert offending == []
+    assert _find_looser_than_configured(_settings(tmp_path), []) == []
 
 
-def test_find_looser_than_configured_ignores_a_non_string_scalar(
+def test_find_looser_than_configured_flags_an_allow_where_configured_deny(
     tmp_path: Path,
 ) -> None:
-    settings = _settings(tmp_path)
+    offending = _find_looser_than_configured(
+        _settings(tmp_path), [_rule("webfetch", "*", "allow")]
+    )
 
-    offending = _find_looser_than_configured(settings, {"webfetch": {"*": "deny"}})
+    assert offending == ["webfetch '*' allowed (configured deny)"]
+
+
+def test_find_looser_than_configured_ignores_an_allow_where_configured_allow(
+    tmp_path: Path,
+) -> None:
+    offending = _find_looser_than_configured(
+        _settings(tmp_path), [_rule("read", "*", "allow")]
+    )
 
     assert offending == []
 

@@ -87,7 +87,9 @@ On any other host, enabling it fails loudly at boot rather than silently degradi
 For the Mac Mini M4 deployment target specifically,
 [`docs/heart/mac-mini-m4.toml`](docs/heart/mac-mini-m4.toml) is a complete,
 copy-to-`ansina.toml` profile with every validated `[heart]`/`[heart.tick]`/
-`[heart.journal]` value, annotated with the measurement behind it.
+`[heart.journal]` value, annotated with the measurement behind it. To run the full
+stack as a service there (Heart, Brain, telemetry shipping, OpenCode), see
+[`docs/deploy/mac-mini.md`](docs/deploy/mac-mini.md).
 
 Once loaded, the Heart runs an autonomic tick loop (`[heart.tick]`): every
 `interval_seconds` it decides idle/act/escalate. `GET /heart/tick` reports its
