@@ -41,7 +41,7 @@
 
     <!--
       Ansina reads only its own process environment. Add secrets here as
-      <key>NAME</key><string>value</string> pairs, e.g. ANSINA_BRAIN_API_KEY.
+      <key>NAME</key><string>value</string> pairs, e.g. ANSINA_BRAIN__API_KEY.
       A plist holding secrets must stay root-owned 0600 (the install script
       enforces this). Changing a value means restarting the service.
       HOME and PATH are required: a LaunchDaemon starts with neither.

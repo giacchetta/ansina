@@ -227,6 +227,14 @@ service-status: ## [Mac Mini] Show the launchd job state and call /healthz + /re
 remote-deploy: ## [Mac Mini] Deploy origin/main: sync, restart, health-check, auto-rollback (see .envrc)
 	scripts/remote-deploy.sh
 
+# Issue #85: runs the daemon's real Vector and OpenCode preflight() on the Mac Mini
+# and prints a verdict per check, so a silently skipped sidecar/executor shows up
+# before the service is started. Read-only; needs the real host, so it stays out of
+# `check`/`check-all`.
+.PHONY: remote-preflight
+remote-preflight: ## [Mac Mini] Run the real Vector + OpenCode preflight checks and print each verdict (see .envrc)
+	scripts/remote-preflight.sh
+
 .PHONY: check
 check: lint format-check typecheck test ## Run everything the daemon's CI `check` job runs
 

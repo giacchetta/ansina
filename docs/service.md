@@ -27,6 +27,9 @@ Check on it with `make service-status` (launchd state, `/healthz`, `/readyz`;
 
 ## Configuration and secrets
 
+First-time host setup (Vector and OpenCode pins, the production config template, the
+secret names, `make remote-preflight`) is in [`deploy/mac-mini.md`](deploy/mac-mini.md).
+
 - Live config is the gitignored `ansina.toml` in the deploy checkout.
 - Secrets are plain environment variables **of the service process**. Ansina reads only
   its own environment: no `.envrc`/direnv, no shell-rc sourcing, no env-loading wrapper.
