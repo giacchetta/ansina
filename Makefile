@@ -219,6 +219,14 @@ service-status: ## [Mac Mini] Show the launchd job state and call /healthz + /re
 	@echo; echo "--- $(ANSINA_URL)/readyz"; curl -sS --max-time 5 "$(ANSINA_URL)/readyz" || echo "readyz: unreachable"
 	@echo
 
+# Issue #84: on-demand deploy of origin/main to the Mac Mini service. Local driver
+# refuses a dirty worktree / unpushed HEAD before any ssh; the remote half syncs,
+# restarts, health-checks and auto-rolls back. Real host + sudoers rule needed, so
+# it stays out of `check`/`check-all`.
+.PHONY: remote-deploy
+remote-deploy: ## [Mac Mini] Deploy origin/main: sync, restart, health-check, auto-rollback (see .envrc)
+	scripts/remote-deploy.sh
+
 .PHONY: check
 check: lint format-check typecheck test ## Run everything the daemon's CI `check` job runs
 

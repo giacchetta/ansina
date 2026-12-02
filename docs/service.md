@@ -37,6 +37,17 @@ Check on it with `make service-status` (launchd state, `/healthz`, `/readyz`;
   (re-run the install script after editing the template, or
   `sudo launchctl kickstart -k system/com.ansina.daemon` for a plain restart).
 
+## Deploying
+
+`make remote-deploy` (from a clean, pushed local checkout) deploys `origin/main` to the
+deploy checkout, restarts the service, waits for `/healthz` + `/readyz`, and rolls back to
+the previous commit (exiting non-zero) if it never becomes healthy. It needs a narrow
+sudoers rule on the Mac Mini permitting exactly this command, passwordless:
+
+```
+lucianog ALL=(root) NOPASSWD: /bin/launchctl kickstart -k system/com.ansina.daemon
+```
+
 ## FileVault and reboots
 
 FileVault is enforced on the Mac Mini and cannot be turned off. After a reboot the data
