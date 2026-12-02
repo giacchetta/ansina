@@ -78,4 +78,4 @@ Package one-liners (not in a routed doc):
 - **Refused by design**: any chat channel / `ChannelId` abstraction, any Ansina-hosted WebUI (`docs/architecture/blueprint.md` §2).
 - **Subprocess policy**: the daemon shells out only in `ansina.dev` (once at boot) and `ansina.opencode` (runs). `telemetry` never shells out (`getrusage`, not `ps`); `heart.eval` (dev-tooling, shells to git) is never imported by the daemon runtime.
 - **Defaults**: `[heart]`, `[brain]`, `[opencode]`, `[telemetry]`, `[dev]`, `[security.oidc]`, `[security.cors]`, `[telemetry.s3]` are all `enabled = false` in the repository/CI default.
-- **Open gaps** (details in subsystem docs): OpenCode shared-service config caching and `debug config` permission parse (`docs/agents/opencode.md`); no portable non-Apple Heart adapter, so a non-Apple host with Heart enabled fails at boot.
+- **Open gaps** (details in subsystem docs): OpenCode shared-service config caching (`docs/agents/opencode.md`); no portable non-Apple Heart adapter, so a non-Apple host with Heart enabled fails at boot.

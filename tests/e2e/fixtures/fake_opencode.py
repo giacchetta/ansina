@@ -15,10 +15,11 @@ Answers exactly the three invocation shapes `ansina.opencode` actually makes:
 
 - `--version` -> a fixed version string on stdout, matching the prefix the test
   configures `[opencode] required_version_prefix` to.
-- `debug config` -> a minimal JSON object with an empty `permission` block, so
-  `ansina.opencode.preflight._resolve_effective_permission`'s own best-effort scan
-  finds nothing looser than configured (an empty block can't be looser than
-  anything) and the preflight's final check passes cleanly.
+- `debug config` -> the real v2 shape: a list of config-source documents, one of
+  which carries `info.permissions` as an ordered `{action, resource, effect}`
+  rule list translated from the `OPENCODE_CONFIG_CONTENT` the child was given
+  (`bash` -> `shell`), so the preflight's effective-permission check really
+  runs and finds exactly what Ansina configured.
 - `run <prompt> [flags...]` -> a short, canned sequence of line-delimited JSON
   events on stdout, then exits 0 — real output a real `OpencodeCliRunner.run()`
   parses through `ansina.opencode.events.parse_run_event` exactly as it would the
@@ -43,7 +44,9 @@ Not `pytest`-collected (no `test_*`/`*_test` name) — but, unlike `scripts/*.py
 from __future__ import annotations
 
 import json
+import os
 import sys
+from typing import Any
 
 _VERSION = "opencode v2.0.0-fake"
 
@@ -83,13 +86,26 @@ def _run_argv_is_valid(run_args: list[str]) -> str | None:
     return None
 
 
+def _debug_config() -> list[dict[str, Any]]:
+    content = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
+    rules: list[dict[str, str]] = []
+    for key, value in content.get("permission", {}).items():
+        action = "shell" if key == "bash" else key
+        pairs = value.items() if isinstance(value, dict) else [("*", value)]
+        rules.extend(
+            {"action": action, "resource": resource, "effect": effect}
+            for resource, effect in pairs
+        )
+    return [{"type": "document", "info": {"permissions": rules}}]
+
+
 def main(argv: list[str]) -> int:
     if "--version" in argv:
         print(_VERSION)
         return 0
 
     if len(argv) >= 2 and argv[0] == "debug" and argv[1] == "config":
-        print(json.dumps({"permission": {}}))
+        print(json.dumps(_debug_config()))
         return 0
 
     if argv and argv[0] == "run":
