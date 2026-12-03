@@ -1802,6 +1802,69 @@ def test_opencode_run_submission_executes_against_a_fake_binary(
     assert events == ["submitted", "started", "run_event", "run_event", "completed"]
 
 
+def test_opencode_http_runner_executes_against_the_fake_server(
+    tmp_path: Path,
+) -> None:
+    """Issue #89 against a real daemon boot: with `[opencode] runner = "http"` a run
+    submitted through `POST /opencode/runs` is driven over HTTP + SSE against the
+    supervised (fake) server — authenticated with the password Ansina generated —
+    and its events land in the `opencode` telemetry, exactly as the CLI runner's do.
+    """
+    server_port = _free_port()
+    spool_dir = tmp_path / "telemetry-spool"
+    env = {
+        **_opencode_server_env(tmp_path, server_port),
+        "ANSINA_SECURITY__ADMIN_USERNAME": _E2E_ADMIN_USERNAME,
+        "ANSINA_SECURITY__API_TOKEN": _E2E_TOKEN,
+        "ANSINA_OPENCODE__RUNNER": "http",
+    }
+
+    with _launch_server(tmp_path, env=env) as srv:
+        assert _wait_for_ready(srv.base_url)["opencode_server"] is True
+        headers = {"Authorization": f"Bearer {_E2E_TOKEN}"}
+        submit = httpx.post(
+            f"{srv.base_url}/opencode/runs",
+            headers=headers,
+            json={"prompt": "say hello"},
+        )
+        assert submit.status_code == 202
+        run_id = submit.json()["id"]
+
+        opencode_log = spool_dir / "opencode.jsonl"
+        assert opencode_log.exists(), (
+            "no submitted telemetry line before the route returned"
+        )
+
+        deadline = time.monotonic() + 15.0
+        status = "queued"
+        while time.monotonic() < deadline:
+            page = httpx.get(f"{srv.base_url}/opencode/runs/{run_id}", headers=headers)
+            status = page.json()["status"]
+            if status not in ("queued", "running"):
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail(f"run never reached a terminal status (last: {status!r})")
+
+    assert status == "succeeded"
+    lines = [
+        json.loads(line)
+        for line in opencode_log.read_text().splitlines()
+        if json.loads(line)["run_id"] == run_id
+    ]
+    # submitted -> started -> one run_event per session event the fake emitted
+    # (started, text delta, text ended, succeeded) -> completed.
+    assert [line["event"] for line in lines] == [
+        "submitted",
+        "started",
+        "run_event",
+        "run_event",
+        "run_event",
+        "run_event",
+        "completed",
+    ]
+
+
 def _wait_for_ready(base_url: str, *, timeout: float = 15.0) -> dict[str, bool]:
     deadline = time.monotonic() + timeout
     checks: dict[str, bool] = {}

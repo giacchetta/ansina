@@ -1155,6 +1155,14 @@ class OpencodeSettings(BaseModel):
     server_port: int = Field(default=4096, ge=1024, le=65535)
     server_startup_timeout_seconds: float = Field(default=30.0, gt=0)
 
+    # Issue #89 — which `AgentRunner` executes a run. `"cli"` (default) spawns one
+    # `opencode run` child per run (`OpencodeCliRunner`); `"http"` drives the
+    # supervised `opencode serve` above over HTTP + SSE (`OpencodeHttpRunner`), so
+    # it picks up Ansina's current config (the CLI path goes through OpenCode's
+    # auto-started shared service, which caches it). `"http"` needs the server to be
+    # healthy: while `/readyz` `opencode_server` is false, runs fail fast.
+    runner: Literal["cli", "http"] = "cli"
+
     @model_validator(mode="after")
     def _validate_run_limits(self) -> OpencodeSettings:
         """Two cross-field invariants, same `TelemetrySettings.max_file_bytes

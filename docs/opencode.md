@@ -225,7 +225,7 @@ read its config once and kept it, invisible to OpenCode's own `service` commands
   spawn counts only if that succeeds within `[opencode] server_startup_timeout_seconds`
   (default 30).
 - **Its password.** The server's `/api/*` routes require HTTP basic auth (username
-  `opencode`). Ansina generates a fresh password per daemon process, in memory only,
+  `opencode`). Ansina generates one password per daemon process, in memory only,
   and gives it to the server as `OPENCODE_SERVER_PASSWORD`; it never appears in argv,
   logs, or the CLI runner's environment. (Without one the real server invents its own
   and prints it to stdout, i.e. into the daemon's log.)
@@ -244,7 +244,32 @@ see `docs/agents/opencode.md`). The preflight's effective-permission check can
 therefore read stale rules after a settings change. `opencode service stop` (with the
 same `HOME`) clears it.
 
-The one-shot CLI runner described above is unchanged by this.
+## The HTTP runner (`[opencode] runner = "http"`)
+
+`runner = "cli"` (the default) spawns one `opencode run` child per run. `runner =
+"http"` instead drives the supervised server above: a run creates (or reuses) a session
+with `POST /api/session`, subscribes to the server's `GET /api/event` stream, sends the
+prompt with `POST /api/session/{id}/prompt`, and ends when the session's
+`session.execution.succeeded` / `.failed` / `.interrupted` event arrives. Because the
+server is Ansina's own, a run always sees Ansina's current config, which the CLI path
+(through OpenCode's cached shared service) does not guarantee. The Mac Mini production
+template opts in.
+
+- **Same contract as the CLI runner.** Same `POST /opencode/runs` API, same
+  `queue_max_depth` / `max_concurrent_runs` / size caps / `run_timeout_seconds`, same
+  `kind=opencode/` telemetry. Every event of the run's session is recorded — an event
+  Ansina does not recognise is kept as `other` with its raw type, never dropped.
+- **Timeout and cancel interrupt the turn.** Ansina calls the session's `interrupt`
+  endpoint (best effort) so the server does not keep running a model turn nobody awaits;
+  a timeout then ends the run as `timeout`.
+- **Needs a healthy server.** If `/readyz` `opencode_server` is false the run fails fast
+  with a connection error instead of waiting.
+- **It never approves a permission request.** Ansina's deny-by-default config is the
+  policy; `auto_approve` has no effect on this runner.
+- **The server's API is self-described as experimental.** The behavior above was
+  verified against OpenCode v2.1.4 (a captured `/openapi.json` and SSE streams are
+  pinned in `tests/unit/opencode/fixtures/`), so pin `required_version_prefix`.
+
 
 ## Run telemetry: `kind=opencode/`
 
@@ -395,4 +420,5 @@ intake kill switch's boot-time state read from: `max_runs_retained`/
 `max_entries`/`retention_days` already use) and `intake_paused_on_boot` (whether
 `OpencodeRunService` starts with intake paused — independent of `enabled` itself).
 `server_port` and `server_startup_timeout_seconds` configure the supervised
-`opencode serve` (see "The supervised `opencode serve`" above).
+`opencode serve` (see "The supervised `opencode serve`" above), and `runner` (`"cli"`
+or `"http"`) picks the runner (see "The HTTP runner" above).

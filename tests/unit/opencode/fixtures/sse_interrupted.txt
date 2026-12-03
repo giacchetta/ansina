@@ -1,0 +1,36 @@
+data: {"id":"evt_23cd38da7001NvmSYLH8w1x6HK","type":"server.connected","data":{}}
+
+: heartbeat
+
+data: {"id":"evt_23cd39195001n7m8vzxy6xc45T","created":1796316828053,"type":"session.created","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","slug":"cosmic-comet","version":"2.1.4","projectID":"555b898707d05764a7634093271e44517404ea2f","location":{"directory":"/workspace"},"subpath":""},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":0,"version":1}}
+
+data: {"id":"evt_23cd391a3001MK0fg5WCQfgFwn","created":1796316828067,"type":"session.inbox.enqueued","location":{"directory":"/workspace"},"data":{"inboxID":"msg_23cd391a20017yqw6jbP8SPC2Q","sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","item":{"type":"user","payload":{"text":"Write a 600 word essay about the history of the bicycle, slowly and in detail."},"delivery":"steer"}},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":1,"version":1}}
+
+data: {"id":"evt_23cd391a4001xCasRd4wE6dgxR","created":1796316828069,"type":"session.execution.started","data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ"},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":2,"version":1}}
+
+data: {"id":"evt_23cd391a90012xt3AdgWI9t86Y","created":1796316828073,"metadata":{"instructions":{"initial":true}},"type":"session.instructions.updated","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","delta":{"core/codemode":"e6428fd7742161f6c3a6c86e53cbbe2c6e4dcc462bbf1a1a07bc4fcbeb9e0b0b","core/skill-guidance":"8394362d28c82fa4d13c7a9f5568c05680f6687e07db8f426a0e3c92f3027dc9","core/date":"285bf8d17a724c7af9d24e3af9d5087d9858433a7ee4e6be2fcb70b8a4aa8cb7","core/environment":"3aa977269f799e3febfbc8557a8595411dacaa6bf823ac8218d3868733a679d1"}},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":3,"version":2}}
+
+data: {"id":"evt_23cd391aa001Th2Nz1AAcem52X","created":1796316828074,"type":"session.inbox.delivered","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","inboxID":"msg_23cd391a20017yqw6jbP8SPC2Q"},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":4,"version":1}}
+
+data: {"id":"evt_23cd398e9001p4dLo24vA7NBSk","created":1796316829929,"type":"session.step.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","agent":"build","model":{"id":"big-pickle","providerID":"opencode"},"assistantMessageID":"msg_23cd391b3001669Rncne8qjk16","started":1796316828090},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":5,"version":1}}
+
+data: {"id":"evt_23cd398eb00145NBJBqd4Xnjnb","created":1796316829931,"type":"session.reasoning.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","assistantMessageID":"msg_23cd391b3001669Rncne8qjk16","ordinal":0,"native":{"reasoningField":"reasoning_content"}},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":6,"version":1}}
+
+data: {"id":"evt_23cd39952001hfM2rWvNgYy03y","created":1796316830034,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","assistantMessageID":"msg_23cd391b3001669Rncne8qjk16","ordinal":0,"delta":"The user wants a 600-word essay about the history of the bicycle, slowly and in detail"}}
+
+data: {"id":"evt_23cd39991001puODvdQIyQLw6r","created":1796316830097,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","assistantMessageID":"msg_23cd391b3001669Rncne8qjk16","ordinal":0,"delta":". This is a straightforward writing task. No tools needed."}}
+
+data: {"id":"evt_23cd39992001M1KP1gOO8Zury5","created":1796316830098,"type":"session.reasoning.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","assistantMessageID":"msg_23cd391b3001669Rncne8qjk16","ordinal":0,"text":"The user wants a 600-word essay about the history of the bicycle, slowly and in detail. This is a straightforward writing task. No tools needed.","native":{"reasoningField":"reasoning_content"}},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":7,"version":1}}
+
+data: {"id":"evt_23cd39994001bxzUmHfUclbqSg","created":1796316830100,"type":"session.step.streamed","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","assistantMessageID":"msg_23cd391b3001669Rncne8qjk16"},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":8,"version":1}}
+
+data: {"id":"evt_23cd39995001bU9HkheNbft5Wq","created":1796316830101,"type":"session.step.failed","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","assistantMessageID":"msg_23cd391b3001669Rncne8qjk16","error":{"type":"aborted","message":"Step interrupted"}},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":9,"version":1}}
+
+data: {"id":"evt_23cd39997001h4AM1vb7RtM0hY","created":1796316830103,"type":"session.execution.interrupted","data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","reason":"user"},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":10,"version":1}}
+
+data: {"id":"evt_23cd39f04001lR3cIC87LwQek3","created":1796316831492,"type":"session.usage.updated","data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","cost":0,"tokens":{"input":99,"output":7,"reasoning":123,"cache":{"read":384,"write":0}}}}
+
+data: {"id":"evt_23cd39f05001thhqRhqiO2x3sP","created":1796316831493,"type":"session.renamed","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","title":"Bicycle history in detail"},"durable":{"aggregateID":"ses_dc32c6e6effeeKum25Yw7vZ2QQ","seq":12,"version":1}}
+
+: heartbeat
+

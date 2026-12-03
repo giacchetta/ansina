@@ -106,6 +106,9 @@ binary = "/Users/CHANGE_ME/.opencode/bin/opencode"
 required_version_prefix = "opencode v2."
 # Must be outside the ansina checkout (refused at boot otherwise).
 workspace_dir = "~/.local/state/ansina/opencode"
+# Drive the supervised `opencode serve` over HTTP (always current config) rather than
+# one `opencode run` child per run.
+runner = "http"
 # OpenCode's own driving model, through the same LiteLLM gateway (separate from
 # [brain]). `model` is "ansina/<litellm-model-id>"; "ansina" is the fixed provider id.
 provider_base_url = "https://CHANGE_ME/v1"

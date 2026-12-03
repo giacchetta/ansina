@@ -29,7 +29,12 @@ Answers exactly the four invocation shapes `ansina.opencode` actually makes:
   then exits 0 (issue #88's supervised server). It appends one JSON line (`pid`,
   `has_password`, the `OPENCODE_CONFIG_CONTENT` it was spawned with) to
   `$FAKE_OPENCODE_SERVE_LOG` when set, so a test can prove which config the
-  long-lived server really got and kill it by pid.
+  long-lived server really got and kill it by pid. It also speaks the session
+  routes `OpencodeHttpRunner` uses (issue #89), with the framing recorded from a
+  real v2.1.4 server: `POST /api/session`, `POST /api/session/{id}/prompt` (returns
+  at once), one global SSE `GET /api/event` opening with `server.connected`, and
+  `POST /api/session/{id}/interrupt`. A prompt produces a short canned turn ending
+  in `session.execution.succeeded`.
 
 The `run` branch validates its own flags against an allow-list of what the real
 v2 CLI actually accepts (`--format`/`--session`/`--model`/`--agent`/`--continue`/
@@ -52,10 +57,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import signal
 import socketserver
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -117,6 +124,32 @@ def _serve_args(serve_args: list[str]) -> tuple[str, int] | str:
     return values.get("--hostname", "127.0.0.1"), int(values["--port"])
 
 
+_SUBSCRIBERS: list[queue.Queue[dict[str, Any]]] = []
+_SUBSCRIBERS_LOCK = threading.Lock()
+
+
+def _broadcast(event: dict[str, Any]) -> None:
+    with _SUBSCRIBERS_LOCK:
+        for subscriber in _SUBSCRIBERS:
+            subscriber.put(event)
+
+
+def _session_event(event_type: str, session_id: str, **data: Any) -> dict[str, Any]:
+    return {"type": event_type, "data": {"sessionID": session_id, **data}}
+
+
+def _canned_turn(session_id: str) -> None:
+    """What a prompt makes the fake server emit — the same shape and order the real
+    server produced (`tests/unit/opencode/fixtures/sse_succeeded.txt`), minus the
+    parts nothing asserts on.
+    """
+    time.sleep(0.1)  # the prompt response is already on the wire, like the real one
+    _broadcast(_session_event("session.execution.started", session_id))
+    _broadcast(_session_event("session.text.delta", session_id))
+    _broadcast(_session_event("session.text.ended", session_id, text="Hi!"))
+    _broadcast(_session_event("session.execution.succeeded", session_id))
+
+
 class _ServeHandler(BaseHTTPRequestHandler):
     """Mirrors what the real v2 server does that Ansina relies on: `/api/*` is
     behind HTTP basic auth (username `opencode`, password from
@@ -124,26 +157,82 @@ class _ServeHandler(BaseHTTPRequestHandler):
     and 401 JSON otherwise. Measured against a real v2.1.4 binary.
     """
 
-    def do_GET(self) -> None:
+    def _authorized(self) -> bool:
         expected = (
             "Basic "
             + base64.b64encode(
                 f"opencode:{os.environ.get('OPENCODE_SERVER_PASSWORD', '')}".encode()
             ).decode()
         )
-        authorized = self.headers.get("Authorization") == expected
-        if self.path == "/api/info" and authorized:
-            status, body = 200, {"version": "2.0.0-fake", "pid": os.getpid()}
-        elif not authorized:
-            status, body = 401, {"_tag": "UnauthorizedError"}
-        else:
-            status, body = 404, {"_tag": "NotFound"}
+        return self.headers.get("Authorization") == expected
+
+    def _reply(self, status: int, body: dict[str, Any]) -> None:
         payload = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        assert isinstance(body, dict)
+        return body
+
+    def do_GET(self) -> None:
+        if not self._authorized():
+            self._reply(401, {"_tag": "UnauthorizedError"})
+        elif self.path == "/api/info":
+            self._reply(200, {"version": "2.0.0-fake", "pid": os.getpid()})
+        elif self.path == "/api/event":
+            self._stream_events()
+        else:
+            self._reply(404, {"_tag": "NotFound"})
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            self._reply(401, {"_tag": "UnauthorizedError"})
+            return
+        body = self._read_json()
+        parts = self.path.strip("/").split("/")  # api / session / <id> / <verb>
+        if self.path == "/api/session":
+            self._reply(200, {"data": {"id": f"ses_fake_{int(time.time() * 1000)}"}})
+        elif len(parts) == 4 and parts[:2] == ["api", "session"]:
+            session_id, verb = parts[2], parts[3]
+            if verb == "prompt":
+                self._reply(200, {"data": {"sessionID": session_id, **body}})
+                threading.Thread(target=_canned_turn, args=(session_id,)).start()
+            elif verb == "interrupt":
+                self._reply(200, {"interrupted": False})
+            else:
+                self._reply(404, {"_tag": "NotFound"})
+        else:
+            self._reply(404, {"_tag": "NotFound"})
+
+    def _stream_events(self) -> None:
+        """One global SSE stream: `data:` lines only, `server.connected` first."""
+        subscriber: queue.Queue[dict[str, Any]] = queue.Queue()
+        with _SUBSCRIBERS_LOCK:
+            _SUBSCRIBERS.append(subscriber)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"type":"server.connected","data":{}}\n\n')
+            self.wfile.flush()
+            while True:
+                try:
+                    event = subscriber.get(timeout=0.5)
+                    self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                except queue.Empty:
+                    self.wfile.write(b": heartbeat\n\n")
+                self.wfile.flush()
+        except OSError:
+            return  # the client went away
+        finally:
+            with _SUBSCRIBERS_LOCK:
+                _SUBSCRIBERS.remove(subscriber)
 
     def log_message(self, format: str, *args: object) -> None:
         return

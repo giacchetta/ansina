@@ -4,13 +4,14 @@ import copy
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 import ansina.opencode.preflight as preflight_module
 from ansina.config.settings import OpencodeSettings, Settings, TelemetrySettings
 from ansina.opencode.config import render_opencode_config
+from ansina.opencode.http_runner import OpencodeHttpRunner
 from ansina.opencode.preflight import (
     _configured_rules,
     _find_looser_than_configured,
@@ -52,6 +53,7 @@ def _settings(
     binary: str = "opencode",
     required_version_prefix: str = "",
     preflight_timeout_seconds: float = 30.0,
+    runner: Literal["cli", "http"] = "cli",
 ) -> Settings:
     """See `tests/unit/opencode/test_workspace.py`'s own `_settings` docstring
     for why `telemetry`/`opencode` are passed as complete model instances.
@@ -62,6 +64,7 @@ def _settings(
         required_version_prefix=required_version_prefix,
         workspace_dir=tmp_path / "workspace",
         preflight_timeout_seconds=preflight_timeout_seconds,
+        runner=runner,
     )
     return Settings(telemetry=TelemetrySettings(enabled=True), opencode=opencode)
 
@@ -682,3 +685,19 @@ def test_build_opencode_service_returns_a_runner_on_success(
 
     assert isinstance(service, OpencodeCliRunner)
     assert service.opencode_path == "/usr/opencode"
+
+
+def test_build_opencode_service_returns_the_http_runner_when_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #89: `[opencode] runner = "http"` swaps the adapter, nothing else —
+    the preflight still gates it, so a failed check is still `None`.
+    """
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/opencode")
+
+    service = build_opencode_service(
+        _settings(tmp_path, runner="http"), runner=_make_runner()
+    )
+
+    assert isinstance(service, OpencodeHttpRunner)
+    assert build_opencode_service(_settings(tmp_path, enabled=False)) is None

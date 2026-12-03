@@ -1425,6 +1425,7 @@ def test_opencode_defaults(clean_env: None, tmp_cwd: Path) -> None:
     assert opencode.agent == ""
     assert opencode.auto_approve is True
     assert opencode.server_port == 4096
+    assert opencode.runner == "cli"
     assert opencode.server_startup_timeout_seconds == 30.0
 
     permission = opencode.permission
@@ -1828,6 +1829,12 @@ def test_opencode_settings_disabled_accepts_direct_construction() -> None:
 
     assert settings.enabled is False
     assert isinstance(settings.permission, OpencodePermissionSettings)
+
+
+def test_opencode_runner_accepts_cli_and_http_only() -> None:
+    assert OpencodeSettings(runner="http").runner == "http"
+    with pytest.raises(ValidationError):
+        OpencodeSettings(runner="grpc")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("port", [0, 80, 1023, 65536])

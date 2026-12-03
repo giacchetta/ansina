@@ -28,6 +28,7 @@ from ansina.opencode.events import (
     RunRequest,
     RunStatus,
 )
+from ansina.opencode.http_runner import OpencodeHttpRunner
 from ansina.opencode.interventions import (
     OpencodeAction,
     build_nudge_request,
@@ -85,6 +86,7 @@ __all__ = [
     "AgentRunner",
     "OpencodeAction",
     "OpencodeCliRunner",
+    "OpencodeHttpRunner",
     "OpencodeRun",
     "OpencodeRunRepository",
     "OpencodeRunService",

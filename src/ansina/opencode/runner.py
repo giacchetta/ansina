@@ -1,6 +1,6 @@
 """`AgentRunner` — the port every "Hands" executor adapter implements — and
-`OpencodeCliRunner`, the one adapter: a one-shot `opencode run --format json`
-child per call. See issue #75.
+`OpencodeCliRunner`, the first adapter: a one-shot `opencode run --format json`
+child per call. See issue #75. (`OpencodeHttpRunner`, issue #89, is the second.)
 
 The load-bearing invariant, borrowed from `BrainProvider.stream()`
 (`ansina.brain.provider`, itself borrowed from OpenClaw's `ApiProvider` —
@@ -44,12 +44,9 @@ from typing import Protocol, runtime_checkable
 import anyio.to_thread
 
 from ansina.config.settings import Settings
-from ansina.errors import (
-    OpencodeBusyError,
-    OpencodeRunFailedError,
-    OpencodeUnavailableError,
-)
+from ansina.errors import OpencodeUnavailableError
 from ansina.logging import get_logger
+from ansina.opencode.admission import AdmissionGate, check_prompt_size
 from ansina.opencode.env import build_opencode_env
 from ansina.opencode.events import (
     RunEvent,
@@ -73,8 +70,8 @@ OnEvent = Callable[[RunEvent], None]
 class AgentRunner(Protocol):
     """The port. Structural, like `HeartRuntime`/`BrainProvider` — speaks only
     in `RunRequest`/`RunEvent`/`RunOutcome`, never argv/pids/stdout, so a
-    future `opencode serve` + httpx adapter (a persistent server, polled or
-    SSE-driven) is a pure append with no change to a caller of this Protocol.
+    `opencode serve` + httpx adapter (`OpencodeHttpRunner`, issue #89) is a pure
+    append with no change to a caller of this Protocol.
     """
 
     async def run(self, request: RunRequest, on_event: OnEvent) -> RunOutcome:
@@ -101,14 +98,11 @@ class OpencodeCliRunner:
     issue #81, which removed a `--dir` flag `_build_argv()` used to pass
     that the real CLI rejects outright).
 
-    Concurrency and backlog are enforced per instance, not per Protocol —
-    `asyncio.Semaphore(max_concurrent_runs)` bounds how many children may
-    actually be spawned/running at once; `_admitted` (guarded by
-    `_admission_lock`) bounds the total number of calls admitted into `run()`
-    at all (waiting on that semaphore, or already running) against
-    `queue_max_depth`, checked and incremented *before* the semaphore is ever
-    acquired, so a caller that would push the backlog past its own configured
-    depth is refused immediately rather than queued unboundedly.
+    Concurrency and backlog are enforced per instance, not per Protocol, by
+    `ansina.opencode.admission.AdmissionGate` (shared with `OpencodeHttpRunner`):
+    `max_concurrent_runs` bounds how many children may actually be running at
+    once, and `queue_max_depth` bounds the calls admitted into `run()` at all,
+    checked before the concurrency permit is ever acquired.
     """
 
     def __init__(
@@ -123,9 +117,7 @@ class OpencodeCliRunner:
         self._opencode_path = opencode_path
         self._spawner = spawner
         self._clock = clock
-        self._semaphore = asyncio.Semaphore(settings.opencode.max_concurrent_runs)
-        self._admission_lock = asyncio.Lock()
-        self._admitted = 0
+        self._gate = AdmissionGate(settings.opencode)
 
     @property
     def opencode_path(self) -> str | None:
@@ -137,32 +129,15 @@ class OpencodeCliRunner:
         return self._opencode_path
 
     async def run(self, request: RunRequest, on_event: OnEvent) -> RunOutcome:
-        opencode = self._settings.opencode
         if self._opencode_path is None:
             raise OpencodeUnavailableError(
                 "OpencodeCliRunner has no resolved opencode_path — construct "
                 "it via ansina.opencode.preflight.build_opencode_service, "
                 "which only ever returns a runner on a clean preflight pass"
             )
-        if len(request.prompt) > opencode.max_prompt_chars:
-            raise OpencodeRunFailedError(
-                f"request.prompt is {len(request.prompt)} chars, exceeding "
-                f"opencode.max_prompt_chars={opencode.max_prompt_chars}"
-            )
-
-        async with self._admission_lock:
-            if self._admitted >= opencode.queue_max_depth:
-                raise OpencodeBusyError(
-                    f"opencode.queue_max_depth={opencode.queue_max_depth} "
-                    "would be exceeded by admitting this run"
-                )
-            self._admitted += 1
-        try:
-            async with self._semaphore:
-                return await self._run_one(request, on_event)
-        finally:
-            async with self._admission_lock:
-                self._admitted -= 1
+        check_prompt_size(request.prompt, self._settings.opencode)
+        async with self._gate.slot():
+            return await self._run_one(request, on_event)
 
     def _build_argv(self, request: RunRequest) -> list[str]:
         assert self._opencode_path is not None  # guarded by `run()` above

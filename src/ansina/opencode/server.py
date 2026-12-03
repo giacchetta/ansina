@@ -49,6 +49,7 @@ import shutil
 import socket
 import time
 from collections.abc import Awaitable, Callable
+from functools import cache
 from pathlib import Path
 from typing import Protocol
 
@@ -81,6 +82,20 @@ _LIVENESS_DELAY_SECONDS = 0.5
 _RESTART_BACKOFF_INITIAL_SECONDS = 1.0
 _RESTART_BACKOFF_MAX_SECONDS = 30.0
 _PROBE_TIMEOUT_SECONDS = 0.5
+
+
+@cache
+def process_password() -> str:
+    """The one server password of this daemon process, generated on first use and
+    held only in memory (`secrets.token_urlsafe`) — never logged, never in argv.
+
+    `build_opencode_server` hands it to the child as `OPENCODE_SERVER_PASSWORD`, and
+    `OpencodeHttpRunner` reads it here to authenticate. A function rather than an
+    attribute on `OpencodeServer`, so there is no public password attribute and the
+    runner and server need no wiring between them in `create_app`.
+    """
+    return secrets.token_urlsafe(32)
+
 
 PortProbe = Callable[[int], bool]
 ReadyProbe = Callable[[int, str], bool]
@@ -302,7 +317,7 @@ def build_opencode_server(
     *,
     which: Callable[[str], str | None] = shutil.which,
     spawner: Spawner = spawn_subprocess,
-    password_factory: Callable[[], str] = lambda: secrets.token_urlsafe(32),
+    password_factory: Callable[[], str] = process_password,
 ) -> OpencodeServer | None:
     """`None` when `[opencode] enabled` is false, or the binary can't be resolved
     (preflight already confirmed it for any caller that got this far; kept as a

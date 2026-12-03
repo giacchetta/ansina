@@ -660,6 +660,13 @@ server_port = 4096
 # retried with backoff). Its shutdown grace window is shutdown_timeout_seconds.
 server_startup_timeout_seconds = 30.0
 
+# Which runner executes a run. "cli" (default): one `opencode run` child per run.
+# "http": drive the supervised server above over HTTP + SSE, so a run always sees
+# Ansina's current config (the CLI path goes through OpenCode's own auto-started
+# shared service, which caches config). "http" needs /readyz `opencode_server` to be
+# true: while it is not, runs fail fast. `auto_approve` has no effect with "http".
+runner = "cli"
+
 [opencode.permission]
 # The deny-by-default permission block rendered into the generated
 # opencode.json (and, as defense in depth, into the OPENCODE_CONFIG_CONTENT

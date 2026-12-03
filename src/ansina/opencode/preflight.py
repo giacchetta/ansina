@@ -29,7 +29,8 @@ from ansina.config.settings import Settings
 from ansina.logging import get_logger
 from ansina.opencode.config import render_opencode_config
 from ansina.opencode.env import build_opencode_env
-from ansina.opencode.runner import OpencodeCliRunner
+from ansina.opencode.http_runner import OpencodeHttpRunner
+from ansina.opencode.runner import AgentRunner, OpencodeCliRunner
 from ansina.opencode.workspace import ensure_workspace
 
 logger = get_logger(__name__)
@@ -320,17 +321,17 @@ def preflight(
 
 def build_opencode_service(
     settings: Settings, *, runner: VersionRunner = subprocess.run
-) -> OpencodeCliRunner | None:
+) -> AgentRunner | None:
     """`None` on any failed preflight check — the `build_vector_sidecar`/
     `build_heart_runtime`/`build_brain_provider`/`build_report_storage`
-    no-op shape. Returns a real `OpencodeCliRunner`, already constructed
-    with the preflight-resolved `opencode_path`, on a clean pass — issue #75
-    swaps what was, through issue #74, a bare `OpencodePreflightResult`
-    sentinel for this real runner, with no change to this function's own
-    `None`-when-off contract or to any existing call site (every one of
-    which only ever checked the result for `None`).
+    no-op shape. On a clean pass, the runner `[opencode] runner` selects (issue
+    #89): `OpencodeCliRunner` (default), already constructed with the
+    preflight-resolved `opencode_path`, or `OpencodeHttpRunner`, which talks to the
+    supervised server `create_app` builds separately.
     """
     result = preflight(settings, runner=runner)
     if result.opencode_path is None:
         return None
+    if settings.opencode.runner == "http":
+        return OpencodeHttpRunner(settings)
     return OpencodeCliRunner(settings, opencode_path=result.opencode_path)

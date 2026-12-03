@@ -25,6 +25,7 @@ from ansina.opencode.server import (
     api_is_ready,
     build_opencode_server,
     port_is_free,
+    process_password,
 )
 
 _PORT = 4321
@@ -578,11 +579,14 @@ def test_build_snapshots_the_config_so_a_new_setting_needs_a_new_server(
 # --- the server password -------------------------------------------------------
 
 
-def test_build_gives_the_server_a_fresh_password_in_its_env_only(
+def test_build_gives_the_server_the_process_password_in_its_env_only(
     clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real server invents (and prints!) its own password when not given one;
-    Ansina supplies it instead, via env only — never argv, never the CLI env.
+    Ansina supplies it instead, via env only — never argv, never the CLI env. It is
+    the one per-process `process_password()` (issue #89: `OpencodeHttpRunner` reads
+    the same one to authenticate), so a rebuilt server — a monitor restart reuses
+    the build — carries the same credential.
     """
     settings = _settings(tmp_cwd, monkeypatch)
 
@@ -602,7 +606,8 @@ def test_build_gives_the_server_a_fresh_password_in_its_env_only(
 
     pw_a = first.calls[0][1]["OPENCODE_SERVER_PASSWORD"]
     pw_b = second.calls[0][1]["OPENCODE_SERVER_PASSWORD"]
-    assert len(pw_a) >= 32 and pw_a != pw_b
+    assert pw_a == pw_b == process_password()
+    assert len(pw_a) >= 32
     assert pw_a not in " ".join(first.calls[0][0])
     assert "OPENCODE_SERVER_PASSWORD" not in build_opencode_env(settings)
 
@@ -682,3 +687,8 @@ def test_api_is_ready_false_when_the_peer_hangs_up_mid_request() -> None:
         thread.start()
         assert api_is_ready(port, "s3cret") is False
         thread.join(timeout=5)
+
+
+def test_process_password_is_one_stable_secret_per_process() -> None:
+    assert process_password() == process_password()
+    assert len(process_password()) >= 32
