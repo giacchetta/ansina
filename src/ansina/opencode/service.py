@@ -15,16 +15,11 @@ makes "every run produces a `submitted` telemetry line before the route returns"
 property this module's own code guarantees rather than an ordering convention the
 caller has to get right.
 
-`tool_call_count`/`permission_denied_count` on `opencode_runs` are reserved columns,
-always `0` as of this issue: `ansina.opencode.events`'s own classification table
-(`_RAW_TYPE_TO_EVENT_TYPE`) is intentionally empty until a real captured
-`opencode run --format json` sample exists to populate it from (see that module's own
-docstring) — inventing a guessed payload-key heuristic here, ahead of that, would be
-exactly the kind of unverified assumption this codebase's "verify, don't assume"
-discipline (the Vector-0.45.x pin, the v1-vs-v2 `--version` shape finding) refuses
-elsewhere. `event_count` (every classified line) and `parse_error_count`
-(`RunOutcome.events_skipped` — lines that failed to parse, already tracked by
-`OpencodeCliRunner` itself) need no such heuristic and are populated for real.
+`tool_call_count`/`permission_denied_count` on `opencode_runs` are counted for real
+(issue #90) from each event's `ansina.opencode.events.tally`, written with the terminal
+status. `event_count` (every classified line) and `parse_error_count`
+(`RunOutcome.events_skipped` — lines that failed to parse, already tracked by the
+runner itself) are populated the same way.
 `intervention_count` is likewise reserved — populated only once a later Heart
 intervention issue actually calls `pause_intake()`/a retry/nudge action against a
 specific run.
@@ -50,7 +45,7 @@ from ansina.errors import (
     OpencodeRunFailedError,
 )
 from ansina.logging import get_logger
-from ansina.opencode.events import RunRequest, RunStatus
+from ansina.opencode.events import RunRequest, RunStatus, tally
 from ansina.opencode.interventions import (
     OpencodeAction,
     build_nudge_request,
@@ -314,6 +309,8 @@ class OpencodeRunService:
         error_detail: str | None = None,
         event_count: int | None = None,
         parse_error_count: int | None = None,
+        tool_call_count: int | None = None,
+        permission_denied_count: int | None = None,
         duration_seconds: float | None = None,
     ) -> OpencodeRun:
         """Offloads `OpencodeRunRepository.update_status()` — explicit, typed
@@ -332,6 +329,8 @@ class OpencodeRunService:
                 error_detail=error_detail,
                 event_count=event_count,
                 parse_error_count=parse_error_count,
+                tool_call_count=tool_call_count,
+                permission_denied_count=permission_denied_count,
                 duration_seconds=duration_seconds,
             )
         )
@@ -344,7 +343,11 @@ class OpencodeRunService:
         `queued` forever.
         """
         start = self._clock()
-        counters = {"event_count": 0}
+        counters = {
+            "event_count": 0,
+            "tool_call_count": 0,
+            "permission_denied_count": 0,
+        }
         try:
             await self._update_status(run_id, "running", started_at=iso(start))
             if self._telemetry is not None:
@@ -352,11 +355,14 @@ class OpencodeRunService:
 
             def on_event(event: RunEvent) -> None:
                 counters["event_count"] += 1
+                tool_calls, denials = tally(event)
+                counters["tool_call_count"] += tool_calls
+                counters["permission_denied_count"] += denials
                 # Issue #78: every event, classified or not, counts as activity —
                 # `OpencodeStateSource`'s stalled-run detection cares whether the
                 # child is still producing *anything*, not whether this codebase has
-                # learned to classify it yet (`ansina.opencode.events`'s own
-                # intentionally empty lookup table).
+                # learned to classify it (`ansina.opencode.events`' lookup table
+                # only knows what real captures justified).
                 self._last_event_at[run_id] = iso(self._clock())
                 if self._telemetry is not None:
                     self._telemetry.record_event(run_id, request.session_id, event)
@@ -375,6 +381,8 @@ class OpencodeRunService:
                 completed_at=iso(self._clock()),
                 duration_seconds=duration,
                 event_count=counters["event_count"],
+                tool_call_count=counters["tool_call_count"],
+                permission_denied_count=counters["permission_denied_count"],
             )
             raise
 
@@ -387,6 +395,8 @@ class OpencodeRunService:
             exit_code=outcome.exit_code,
             error_detail=outcome.error or "",
             event_count=counters["event_count"],
+            tool_call_count=counters["tool_call_count"],
+            permission_denied_count=counters["permission_denied_count"],
             parse_error_count=outcome.events_skipped,
             duration_seconds=outcome.duration_seconds,
         )

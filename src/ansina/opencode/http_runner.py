@@ -30,9 +30,10 @@ terminal `RunOutcome`. Timeout and cancellation interrupt the session first
 (best effort) so the server is not left burning a model turn nobody is waiting for.
 
 Every event of the run's session — known or not — goes through `parse_run_event`
-(redaction + truncation) as `RunEventType.OTHER` with the raw type kept, exactly as
-the CLI path does; nothing is dropped. The adapter never replies to a permission
-request itself: Ansina's deny-by-default config is the policy.
+(redaction + truncation) and the same lookup table the CLI path uses, with the raw
+type kept (unclassified ones are `RunEventType.OTHER`); nothing is dropped. The
+adapter never replies to a permission request itself: Ansina's deny-by-default
+config is the policy.
 """
 
 from __future__ import annotations

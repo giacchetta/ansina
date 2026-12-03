@@ -144,7 +144,7 @@ def test_is_an_agent_runner(tmp_path: Path) -> None:
     assert isinstance(_runner(tmp_path, _Server("")), AgentRunner)
 
 
-async def test_a_succeeded_turn_completes_and_every_session_event_is_other(
+async def test_a_succeeded_turn_completes_and_session_events_are_classified(
     tmp_path: Path,
 ) -> None:
     sse = _fixture("sse_succeeded.txt")
@@ -158,7 +158,8 @@ async def test_a_succeeded_turn_completes_and_every_session_event_is_other(
     assert outcome.error is None and outcome.exit_code is None
     # Nothing of the session's is dropped, known-looking or not.
     assert [e.raw_type for e in events] == [e["type"] for e in expected]
-    assert {e.type for e in events} == {RunEventType.OTHER}
+    # The shared vocabulary (issue #90): text is classified, the rest stays other.
+    assert {e.type for e in events} == {RunEventType.OTHER, RunEventType.TEXT}
     assert [e.sequence for e in events] == list(range(len(expected)))
     assert events[-1].raw_type == "session.execution.succeeded"
     assert "session.text.delta" in {e.raw_type for e in events}

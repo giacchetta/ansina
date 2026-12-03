@@ -1,0 +1,97 @@
+data: {"id":"evt_23d2070f5001ug2vuOTNNiOfWZ","type":"server.connected","data":{}}
+
+: heartbeat
+
+data: {"id":"evt_23d2070fc0010qbO0PNAv1lSy4","created":1796321865980,"type":"session.created","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","slug":"happy-planet","version":"2.1.4","projectID":"c9feeb308061d8bd791a00f79ea5dc7131f00da5","location":{"directory":"/workspace"},"subpath":""},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":0,"version":1}}
+
+data: {"id":"evt_23d2071040013hfrDya2QjN1as","created":1796321865988,"type":"project.updated","location":{"directory":"/workspace"},"data":{"id":"c9feeb308061d8bd791a00f79ea5dc7131f00da5","canonical":"/workspace","time":{"created":1796321771049,"updated":1796321771049,"active":1796321865987},"sandboxes":[]}}
+
+data: {"id":"evt_23d207259001vbde9NIpbMcnUN","created":1796321866329,"type":"integration.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d207260001Pv4Npt1OFLaMkb","created":1796321866336,"type":"provider.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d207266001lHO5wKk0SjbJGF","created":1796321866342,"type":"model.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d207267001A2r5j3Nd6juHJk","created":1796321866343,"type":"agent.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d207267002wCqhkzzjn6tYOK","created":1796321866343,"type":"command.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d207268001JZ3sDO4yeIkR77","created":1796321866344,"type":"skill.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d20726a001Fa7pKcenAnVCWG","created":1796321866346,"type":"websearch.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d207279001ipzcX1tTxbturF","created":1796321866361,"type":"reference.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d207279002gyoNyoFrhfg5Hu","created":1796321866361,"type":"plugin.updated","location":{"directory":"/workspace"},"data":{}}
+
+data: {"id":"evt_23d20727a001GE0estAghPPwyq","created":1796321866362,"type":"session.inbox.enqueued","location":{"directory":"/workspace"},"data":{"inboxID":"msg_23d20711c001bKD9xxWkzBtetW","sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","item":{"type":"user","payload":{"text":"Use the shell tool to run 'echo hi'. If it is denied, just say denied."},"delivery":"steer"}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":1,"version":1}}
+
+data: {"id":"evt_23d20727d001yZMQDXYDQZTTDg","created":1796321866365,"type":"session.execution.started","data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":2,"version":1}}
+
+data: {"id":"evt_23d2072870012XZ3wnPmIfmfs6","created":1796321866375,"metadata":{"instructions":{"initial":true}},"type":"session.instructions.updated","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","delta":{"core/date":"285bf8d17a724c7af9d24e3af9d5087d9858433a7ee4e6be2fcb70b8a4aa8cb7","core/environment":"d061a9ac868d2c6d8a7229393d70817285d8c63130562739847d727bf76e1c34"}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":3,"version":2}}
+
+data: {"id":"evt_23d20728f001iSNqJG9cdy4QLz","created":1796321866383,"type":"session.inbox.delivered","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","inboxID":"msg_23d20711c001bKD9xxWkzBtetW"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":4,"version":1}}
+
+data: {"id":"evt_23d207cc0001MGCMj6F52c1eBZ","created":1796321868992,"type":"session.step.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","agent":"build","model":{"id":"big-pickle","providerID":"opencode"},"assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","started":1796321866401},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":5,"version":1}}
+
+data: {"id":"evt_23d207cc4001WsF5AgJsZDWM12","created":1796321868996,"type":"session.reasoning.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","ordinal":0,"native":{"reasoningField":"reasoning_content"}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":6,"version":1}}
+
+data: {"id":"evt_23d207d2b001swxIfDWhfi01vZ","created":1796321869099,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","ordinal":0,"delta":"**Running the command**\n\nOkay, I think it's time to try running the command. I’m not entirely sure if everything is set up perfectly"}}
+
+data: {"id":"evt_23d207d94001kBfpL2pIOat4f5","created":1796321869204,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","ordinal":0,"delta":", but I’ll"}}
+
+data: {"id":"evt_23d207e19001cvW4gvq4UvncwU","created":1796321869337,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","ordinal":0,"delta":" give it a go and see what happens. If something goes wrong, I’ll just troubleshoot and adjust as needed."}}
+
+data: {"id":"evt_23d207e47001XiiF1eNv0mzTsm","created":1796321869383,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","ordinal":0,"delta":" It’s all part of the process, right? Let’s see if it works!"}}
+
+data: {"id":"evt_23d207e47002W0T8lqPKU3LL5H","created":1796321869383,"type":"session.tool.input.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"52d988f2-7470-4904-8916-0c3d56097b0a","name":"read"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":7,"version":1}}
+
+data: {"id":"evt_23d207e55001K8CajJJCFAi1oy","created":1796321869397,"type":"session.tool.input.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"75a636db-6c55-49a8-b981-fadbdd943df6","name":"read"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":8,"version":1}}
+
+data: {"id":"evt_23d207e7c001ut3cZGC6xuqHBe","created":1796321869436,"type":"session.reasoning.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","ordinal":0,"text":"**Running the command**\n\nOkay, I think it's time to try running the command. I’m not entirely sure if everything is set up perfectly, but I’ll give it a go and see what happens. If something goes wrong, I’ll just troubleshoot and adjust as needed. It’s all part of the process, right? Let’s see if it works!","native":{"reasoningField":"reasoning_content","reasoningDetails":[{"type":"reasoning.encrypted","data":"o2d2ZXJzaW9uAW5lbmNyeXB0ZWRfZGVrc4GiZmtla19pZHhANGFmZWQyNWRhNWM2Yjc1NDQ1NDVkMDAzYjdhODQzZTEyZmU3ZWU2MTEwZTI4ZWU4MWU0ZTA2NjI3YWVkZjVjMm1lbmNyeXB0ZWRfZGVrWQEAV04_MgIgdKhwGoC3TXE7B8Q0YsHQv8U_os63dVfs6NBk4hqZTFOlPppdsPudjNplmIedBYvbPdalYLC71U8Oz7yJQPvKMVXzkzNPr0oN6zIusryr7gKG5aDblb8N_309KB7vOGxBQ_WwddOVXN4gQUfX8z78dlOpcdCakVj552s8oFLlW9lGR0VlcqdgXM8jxXuRc31pkcCQxj8EkGfPdkVB55iid_Hm2df9FTyKR_SC8VvdnncR--bl1C5UlGOVGQItvxRksfbY-ViHc4T8Ze2QtzHfUOnlse6GQO_Glmu_6gRsC3ZMT47-MgIB0v_oFrwRDn4BvC6MNNNlUtKxo3FlbmNyeXB0ZWRfY29udGVudFh4Z0FBQUFBQnJFYkpOTmJPVXloRDEzdHZmcFRfVjF4bEZ4NS1scjlSSEJCc196TlVEZ0ZHRXlUN2M3NTFacEkwdEtqOExObGZoMGFHY1VsNk5mcThTM2g3WHl2cmpnbG1BVDkzY0g4UGdqbF9QZHp5M05ldkZHUUU9","format":"nested-reasoning-summary"}]}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":9,"version":1}}
+
+data: {"id":"evt_23d207e7f0018X2EuExuPEYbhJ","created":1796321869439,"type":"session.tool.input.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"52d988f2-7470-4904-8916-0c3d56097b0a","text":"{\"path\": \"/workspace\"}"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":10,"version":1}}
+
+data: {"id":"evt_23d207e81001FieoxBXBGVSKHW","created":1796321869441,"type":"session.tool.called","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"52d988f2-7470-4904-8916-0c3d56097b0a","input":{"path":"/workspace"},"executed":false},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":11,"version":1}}
+
+data: {"id":"evt_23d207e83001F3onfCPW5Ux11P","created":1796321869443,"type":"session.tool.input.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"75a636db-6c55-49a8-b981-fadbdd943df6","text":"{\"path\": \"/\"}"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":12,"version":1}}
+
+data: {"id":"evt_23d207e84001sesnfU5e0PI1Z8","created":1796321869444,"type":"session.tool.called","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"75a636db-6c55-49a8-b981-fadbdd943df6","input":{"path":"/"},"executed":false},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":13,"version":1}}
+
+data: {"id":"evt_23d207e86001joIbwvMVDzIFU2","created":1796321869446,"type":"session.step.streamed","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":14,"version":1}}
+
+data: {"id":"evt_23d207e8b001TOcj8M1hBwmGZM","created":1796321869451,"type":"session.tool.failed","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"75a636db-6c55-49a8-b981-fadbdd943df6","error":{"type":"permission.rejected","message":"Permission denied: external_directory"},"executed":false},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":15,"version":2}}
+
+data: {"id":"evt_23d207e8d001ODUTT62ohMljrd","created":1796321869453,"type":"session.tool.success","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","id":"52d988f2-7470-4904-8916-0c3d56097b0a","content":[{"type":"text","text":"Read directory /workspace, entries 1-1\na.txt"}],"metadata":{"truncated":false},"executed":false},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":16,"version":2}}
+
+data: {"id":"evt_23d207e8e001V6uBKfmo29miBH","created":1796321869454,"type":"session.step.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d20729a001kYhMyETRzPpKQa","finish":"tool-calls","rawFinish":"tool_calls","cost":0,"tokens":{"input":632,"output":72,"reasoning":8,"cache":{"read":0,"write":0}}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":17,"version":1}}
+
+data: {"id":"evt_23d207e8f001e1E14tp8MYBAIg","created":1796321869455,"type":"session.usage.updated","data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","cost":0,"tokens":{"input":632,"output":72,"reasoning":8,"cache":{"read":0,"write":0}}}}
+
+data: {"id":"evt_23d20847b001tmunVEtfgeaJXF","created":1796321870971,"type":"session.step.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","agent":"build","model":{"id":"big-pickle","providerID":"opencode"},"assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","started":1796321869469},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":18,"version":1}}
+
+data: {"id":"evt_23d20847f001lzC2h933nbuwOx","created":1796321870975,"type":"session.reasoning.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"native":{"reasoningField":"reasoning_content"}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":19,"version":1}}
+
+data: {"id":"evt_23d2084e4001IFhvD6cJ04CGqO","created":1796321871076,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"delta":"**Considering tool availability**\n\nHmm, I don't see any shell or execute tool available right now"}}
+
+data: {"id":"evt_23d20854e001NEU0AuDeTimnTm","created":1796321871182,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"delta":", just the `read` tool. I guess I need to be"}}
+
+data: {"id":"evt_23d2085f6001iLNIaUX3v3tzWQ","created":1796321871350,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"delta":" upfront about that. It looks like I can't proceed with executing commands, so I'll just let the user know that it's not available at the moment. It's always better to be clear about what I can and"}}
+
+data: {"id":"evt_23d20866a001TzdC0DwQjooD4z","created":1796321871466,"type":"session.reasoning.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"delta":" can't do!"}}
+
+data: {"id":"evt_23d208675001avEbgmNgmwOPXJ","created":1796321871477,"type":"session.text.started","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":20,"version":1}}
+
+data: {"id":"evt_23d20867b0013P61t9Ec20MSz1","created":1796321871483,"type":"session.reasoning.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"text":"**Considering tool availability**\n\nHmm, I don't see any shell or execute tool available right now, just the `read` tool. I guess I need to be upfront about that. It looks like I can't proceed with executing commands, so I'll just let the user know that it's not available at the moment. It's always better to be clear about what I can and can't do!","native":{"reasoningField":"reasoning_content","reasoningDetails":[{"type":"reasoning.encrypted","data":"o2d2ZXJzaW9uAW5lbmNyeXB0ZWRfZGVrc4GiZmtla19pZHhANGFmZWQyNWRhNWM2Yjc1NDQ1NDVkMDAzYjdhODQzZTEyZmU3ZWU2MTEwZTI4ZWU4MWU0ZTA2NjI3YWVkZjVjMm1lbmNyeXB0ZWRfZGVrWQEAkbr0ZNEFBLlTvkN8Be51FWYF2ymK4WQ3ge7HVeJApcNd0i7FTzTwkYNGn2J6UZGFec5fXtJr4HKUolFhEdx5GbAxCeblfiSTgHj9TgjLQ3-7te9YyiVcqwENmk6h7AnYwB26mD0n6beQ8ATlIEPPkirDvF0xtCPy5pfQ4n-0LFuz1Sojb-gHFf_j0Sq4ZAdglaNo6n_6fT9ATn44u7UxnGc7SQ2tkzYE4nFkIueQ_LBKYaa897MQiodV-DFK39Cz2lClGsPRnTm2yIkGnbyLkvzKDLBA0avirSsRmPOixnSkr1B8Vb4o7XpgIrsjLySR4xjfS-DssAu2oEKX5xXvynFlbmNyeXB0ZWRfY29udGVudFkBDGdBQUFBQUJyRWJKUHRYRjJmUWNZeUtScm44dnNpZkRKUmd6NWxrS3FISHFUSnZIQUh4bmc0MmgxZ3lOaWlhOFZjc1JaOFhsUjJoUkVmRHBlWVhqYzk4a3A1cEJNMmJFLUl5V2hvZGNqSDhlR05EamEzdEN5M3FhdmN2azFrZ0piQ1B0NTRpNjJ0VlgtekZwR2dUN3dSSVBxY09EaG14ZGVBQlkzM2d0akFvU2l4dTNCM2FMbGs1Z1RWU1VDX25CSHQ1TGZiVW8wQ1VaQS0zNXVjN3lOLUY1djRncEJsdjNOZEFqMFh1a2lSWjBlYThnY3F3YzBJWjRzSG10N2w5LUd4TlVBTU1LSi1GNGo=","format":"nested-reasoning-summary"}]}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":21,"version":1}}
+
+data: {"id":"evt_23d20867c001hmq15PRS4dTLbd","created":1796321871484,"type":"session.text.delta","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"delta":"Denied - I don't have a shell tool available in this environment."}}
+
+data: {"id":"evt_23d20867d001lMKdfdf8N5SI0l","created":1796321871485,"type":"session.text.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","ordinal":0,"text":"Denied - I don't have a shell tool available in this environment."},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":22,"version":1}}
+
+data: {"id":"evt_23d20867e001WwyzyecrydLZ6m","created":1796321871486,"type":"session.step.streamed","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":23,"version":1}}
+
+data: {"id":"evt_23d20867e002AZnO14YtOI4TLM","created":1796321871486,"type":"session.step.ended","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","assistantMessageID":"msg_23d207e930011R3rNSaK1bQeDy","finish":"stop","rawFinish":"stop","cost":0,"tokens":{"input":810,"output":24,"reasoning":31,"cache":{"read":0,"write":0}}},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":24,"version":1}}
+
+data: {"id":"evt_23d20867f001tRFg3vCungCtNi","created":1796321871487,"type":"session.usage.updated","data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","cost":0,"tokens":{"input":1442,"output":96,"reasoning":39,"cache":{"read":0,"write":0}}}}
+
+data: {"id":"evt_23d208680001QWetwaibduPq6c","created":1796321871488,"type":"session.execution.succeeded","data":{"sessionID":"ses_dc2df8f07ffeSTnE9F4juBbeZt"},"durable":{"aggregateID":"ses_dc2df8f07ffeSTnE9F4juBbeZt","seq":25,"version":1}}

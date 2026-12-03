@@ -176,8 +176,8 @@ class DeterministicInterventionPolicy:
     `UNSUPPORTED` branch for it): no existing `OpencodeStateProbe` signal reports
     context-pressure today, and inventing a heuristic ahead of a real signal
     would be exactly the kind of unverified assumption this codebase's "verify,
-    don't assume" discipline (`ansina.opencode.events`'s own intentionally-empty
-    `RunEventType` lookup table) already refuses elsewhere — deferred to #15's own
+    don't assume" discipline (the capture-only `RunEventType` lookup table in
+    `ansina.opencode.events`) already refuses elsewhere — deferred to #15's own
     model-chosen-policy path, which might pick a real signal for this rung.
 
     **Budgets** — two independent gates, deliberately not one, so a persisting

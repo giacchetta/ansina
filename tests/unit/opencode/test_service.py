@@ -297,6 +297,39 @@ async def test_a_completed_run_transitions_through_running_to_succeeded(
     assert events == ["submitted", "started", "run_event", "completed"]
 
 
+async def test_tool_calls_and_denials_are_counted_into_the_run_row(
+    db: Database, tmp_path: Path
+) -> None:
+    def ev(kind: RunEventType, raw: str, seq: int) -> RunEvent:
+        return RunEvent(type=kind, raw_type=raw, payload="{}", sequence=seq)
+
+    events = [
+        ev(RunEventType.TOOL_CALL, "tool_use", 0),
+        ev(RunEventType.TOOL_CALL, "session.tool.called", 1),
+        ev(RunEventType.PERMISSION_DENIED, "session.tool.failed", 2),
+        ev(RunEventType.PERMISSION_DENIED, "tool_use", 3),
+        ev(RunEventType.TEXT, "text", 4),
+    ]
+    outcome = RunOutcome(
+        status=RunStatus.COMPLETED,
+        exit_code=0,
+        events_emitted=5,
+        events_skipped=0,
+        duration_seconds=1.0,
+    )
+    service, repository = _service(
+        db, tmp_path, runner=_FakeAgentRunner(events=events, outcome=outcome)
+    )
+
+    run = await service.submit(RunRequest(prompt="go"))
+    await _wait_until(lambda: repository.get(run.id).status == "succeeded")  # type: ignore[union-attr]
+
+    final = repository.get(run.id)
+    assert final is not None
+    assert (final.tool_call_count, final.permission_denied_count) == (3, 2)
+    assert final.event_count == 5
+
+
 async def test_a_failed_run_persists_the_error_detail(
     db: Database, tmp_path: Path
 ) -> None:

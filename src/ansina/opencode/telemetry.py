@@ -94,8 +94,8 @@ _FILE_PREFIX = "opencode"
 # examples — a tool call's `tool`/`command`/`path`, a permission denial's
 # `permission`/`pattern`/`decision`, a usage report's `prompt_tokens`/
 # `completion_tokens`/`cost`). This is deliberately *not* a classification
-# decision keyed off `RunEvent.type` (which is always `RunEventType.OTHER`
-# today, per `ansina.opencode.events`' own intentionally-empty lookup table) —
+# decision keyed off `RunEvent.type` (the `ansina.opencode.events` table is
+# the one place that classifies; the line carries `raw_type`, not `type`) —
 # just a flat, no-policy field passthrough. `payload` itself is always kept
 # too, so nothing is ever lost because a key wasn't on this list yet.
 _KNOWN_EVENT_FIELDS: tuple[str, ...] = (

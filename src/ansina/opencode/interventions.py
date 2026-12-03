@@ -38,8 +38,8 @@ issue builds. `DeterministicInterventionPolicy` never *selects* `COMPACT` either
 no existing `OpencodeStateProbe` signal reports context-pressure today, and inventing
 one ahead of a real signal would be exactly the kind of unverified assumption this
 codebase's "verify, don't assume" discipline (the Vector-0.45.x pin, the v1-vs-v2
-`--version` shape finding, `ansina.opencode.events`' own intentionally-empty
-`RunEventType` lookup table) already refuses elsewhere. A later, bench-gated issue
+`--version` shape finding, the capture-only `RunEventType` lookup table in
+`ansina.opencode.events`) already refuses elsewhere. A later, bench-gated issue
 (#15, "Heart as structured extractor") is the named path to a model-chosen policy
 that might pick a real signal for this rung.
 """
