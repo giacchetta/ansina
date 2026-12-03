@@ -319,6 +319,22 @@ async def test_the_first_restart_has_no_delay_then_backoff_grows_while_failing(
         await harness.server.stop()
 
 
+async def test_the_monitor_leaves_a_live_server_alone_and_resets_its_backoff(
+    harness: _Harness,
+) -> None:
+    """Deterministic, not timing-lucky: waits until the monitor has completed two
+    full passes (each starts with its 1s interval sleep) over a live child.
+    """
+    await harness.server.start()
+    try:
+        await _until(lambda: harness.sleeps.count(1.0) >= 3)
+
+        assert len(harness.spawner.handles) == 1
+        assert harness.server.is_healthy() is True
+    finally:
+        await harness.server.stop()
+
+
 def test_restart_backoff_schedule() -> None:
     assert _restart_backoff(0) == 0.0
     assert [_restart_backoff(n) for n in (1, 2, 3, 4, 5, 6, 7)] == [
