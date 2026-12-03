@@ -116,6 +116,20 @@ class OpencodeUnavailableError(OpencodeError):
     code: ClassVar[str] = "ansina.opencode.unavailable"
 
 
+class OpencodeServerPortInUseError(OpencodeError):
+    """`[opencode] server_port` is already bound on loopback when the supervised
+    `opencode serve` is about to be spawned — in practice an orphan from an
+    earlier run (or an operator's own `opencode serve`). Refused outright, never
+    silently reused: reusing it would serve whatever stale config that process
+    resolved when it started, which is exactly what supervising the server exists
+    to end. Raised and caught inside `ansina.opencode.server.OpencodeServer`
+    (logged, `/readyz` `opencode_server` stays `false`), never surfaced through
+    a route.
+    """
+
+    code: ClassVar[str] = "ansina.opencode.server_port_in_use"
+
+
 class OpencodeBusyError(OpencodeError):
     """`[opencode] queue_max_depth` would be exceeded by admitting this call.
     Raised synchronously at the top of `OpencodeCliRunner.run()`, before any

@@ -75,7 +75,11 @@ def opencode_app(
             settings=settings.opencode,
         )
 
-    return create_app(settings, opencode_factory=_factory)
+    return create_app(
+        settings,
+        opencode_factory=_factory,
+        opencode_server_factory=lambda _settings: None,
+    )
 
 
 @pytest.fixture

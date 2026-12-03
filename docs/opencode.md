@@ -196,6 +196,56 @@ as-emitted string regardless; a captured sample from a real run like this one is
 a future change would use to populate that table with confirmed, not guessed, OpenCode
 event-type literals.
 
+## The supervised `opencode serve`
+
+With `[opencode] enabled = true` and a clean preflight, Ansina also runs its own
+`opencode serve --hostname 127.0.0.1 --port <server_port>`, spawned at daemon boot
+with the same allow-list environment and rendered config the CLI runner uses (the
+isolated `HOME`, `OPENCODE_CONFIG_CONTENT`, `cwd = workspace_dir`). The config is
+captured when the daemon builds, so **restarting Ansina is what applies a changed
+setting** — for example a tightened `[opencode.permission]` — to the server. This ends
+the earlier situation where `opencode run` auto-started an orphaned shared service that
+read its config once and kept it, invisible to OpenCode's own `service` commands.
+
+- **Loopback only.** The hostname is fixed at `127.0.0.1`; there is no setting for it.
+- **Fixed port, never reused.** `[opencode] server_port` (default `4096`, OpenCode's own
+  default; range 1024-65535) is checked before every spawn. If something already holds
+  it, Ansina logs `server_port <n> is already in use ... refusing to reuse it` and
+  starts nothing — it never adopts the process, because that process would serve stale
+  config. Free the port (e.g. `lsof -iTCP:4096 -sTCP:LISTEN`, then stop that process)
+  or change `server_port`; the monitor starts the server on its own once the port frees.
+- **Restarts.** If the server dies it is restarted: immediately the first time, then
+  after 1s, 2s, 4s ... (capped at 30s) while restarts keep failing.
+- **Shutdown.** Stopping the daemon terminates the server, waits up to
+  `[opencode] shutdown_timeout_seconds`, then kills it; no server outlives the daemon.
+- **Readiness.** `GET /readyz` includes an `opencode_server` check: `true` once the
+  server answers an authenticated `GET /api/info` with 200 and its process is alive.
+  A server that cannot start never takes the daemon down (the CLI runner does not
+  depend on it); it shows up as `opencode_server: false` and a 503 from `/readyz`. A
+  spawn counts only if that succeeds within `[opencode] server_startup_timeout_seconds`
+  (default 30).
+- **Its password.** The server's `/api/*` routes require HTTP basic auth (username
+  `opencode`). Ansina generates a fresh password per daemon process, in memory only,
+  and gives it to the server as `OPENCODE_SERVER_PASSWORD`; it never appears in argv,
+  logs, or the CLI runner's environment. (Without one the real server invents its own
+  and prints it to stdout, i.e. into the daemon's log.)
+
+**Verified against a real `opencode` v2.1.4** (not only the fake): ready in about
+0.5s; loopback-only; SIGKILL then back in about 1.5s; shutdown frees the port with no
+leftover process; an orphaned real server on the port is refused, left running, and
+the supervised one takes over once it exits; and rebuilding with a tightened
+`[opencode.permission]` changes the server's effective config (read back from its
+`GET /api/config`).
+
+**Known limitation, unchanged by this:** the one-shot CLI runner, and the preflight's
+`opencode debug config`, still go through OpenCode's own auto-started shared managed
+service, which caches config at its first spawn (one per `HOME`, default port 49374 —
+see `docs/agents/opencode.md`). The preflight's effective-permission check can
+therefore read stale rules after a settings change. `opencode service stop` (with the
+same `HOME`) clears it.
+
+The one-shot CLI runner described above is unchanged by this.
+
 ## Run telemetry: `kind=opencode/`
 
 Issue #76 adds `ansina.opencode.telemetry.OpencodeTelemetryWriter` — the third
@@ -344,3 +394,5 @@ intake kill switch's boot-time state read from: `max_runs_retained`/
 `run_retention_days` (the identical two-bound sweep shape `[heart.journal]`
 `max_entries`/`retention_days` already use) and `intake_paused_on_boot` (whether
 `OpencodeRunService` starts with intake paused — independent of `enabled` itself).
+`server_port` and `server_startup_timeout_seconds` configure the supervised
+`opencode serve` (see "The supervised `opencode serve`" above).

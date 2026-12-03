@@ -1754,6 +1754,7 @@ def test_opencode_run_submission_executes_against_a_fake_binary(
         "ANSINA_OPENCODE__ENABLED": "true",
         "ANSINA_OPENCODE__WORKSPACE_DIR": str(workspace_dir),
         "ANSINA_OPENCODE__REQUIRED_VERSION_PREFIX": "opencode v2.",
+        "ANSINA_OPENCODE__SERVER_PORT": str(_free_port()),
         "ANSINA_TELEMETRY__ENABLED": "true",
         "ANSINA_TELEMETRY__SPOOL_DIR": str(spool_dir),
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -1799,3 +1800,101 @@ def test_opencode_run_submission_executes_against_a_fake_binary(
     events = [line["event"] for line in final_lines]
     # submitted -> started -> (one run_event per canned fixture line) -> completed.
     assert events == ["submitted", "started", "run_event", "run_event", "completed"]
+
+
+def _wait_for_ready(base_url: str, *, timeout: float = 15.0) -> dict[str, bool]:
+    deadline = time.monotonic() + timeout
+    checks: dict[str, bool] = {}
+    while time.monotonic() < deadline:
+        response = httpx.get(f"{base_url}/readyz", timeout=2.0)
+        checks = response.json().get("checks", {})
+        if response.status_code == 200:
+            return checks
+        time.sleep(0.1)
+    pytest.fail(f"/readyz never became ready (last checks: {checks!r})")
+
+
+def _opencode_server_env(tmp_path: Path, server_port: int) -> dict[str, str]:
+    return {
+        "ANSINA_OPENCODE__ENABLED": "true",
+        "ANSINA_OPENCODE__WORKSPACE_DIR": str(tmp_path / "opencode-workspace"),
+        "ANSINA_OPENCODE__REQUIRED_VERSION_PREFIX": "opencode v2.",
+        "ANSINA_OPENCODE__SERVER_PORT": str(server_port),
+        "ANSINA_OPENCODE__SHUTDOWN_TIMEOUT_SECONDS": "5",
+        "ANSINA_TELEMETRY__ENABLED": "true",
+        "ANSINA_TELEMETRY__SPOOL_DIR": str(tmp_path / "telemetry-spool"),
+        # The child's env is an allow-list; this is how the fake sees the log path.
+        "ANSINA_OPENCODE__INHERIT_ENV_NAMES": '["FAKE_OPENCODE_SERVE_LOG"]',
+        "FAKE_OPENCODE_SERVE_LOG": str(tmp_path / "serve.log"),
+        "PATH": f"{_fake_opencode_bin_dir(tmp_path)}{os.pathsep}{os.environ['PATH']}",
+    }
+
+
+def _port_accepts(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def test_supervised_opencode_server_lifecycle_against_a_fake_binary(
+    tmp_path: Path,
+) -> None:
+    """Issue #88 against a real subprocess boot: `/readyz` reports `opencode_server`,
+    the server listens on loopback, a SIGKILLed server comes back, and a daemon
+    shutdown leaves nothing listening on the port.
+    """
+    server_port = _free_port()
+
+    with _launch_server(
+        tmp_path, env=_opencode_server_env(tmp_path, server_port)
+    ) as srv:
+        checks = _wait_for_ready(srv.base_url)
+        assert checks["opencode_server"] is True
+        assert _port_accepts(server_port)
+
+        spawns = [
+            json.loads(line)
+            for line in (tmp_path / "serve.log").read_text().splitlines()
+        ]
+        assert len(spawns) == 1
+        # Same rendered config the CLI runner is handed, delivered to the server.
+        assert spawns[0]["config"]["permission"]["*"] == "deny"
+        # Ansina supplied the server's password itself (the real one would
+        # otherwise invent and print its own).
+        assert spawns[0]["has_password"] is True
+        os.kill(spawns[0]["pid"], signal.SIGKILL)
+
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if len((tmp_path / "serve.log").read_text().splitlines()) == 2:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("the killed opencode server was never restarted")
+        assert _wait_for_ready(srv.base_url)["opencode_server"] is True
+
+    deadline = time.monotonic() + 10.0
+    while _port_accepts(server_port) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _port_accepts(server_port), "opencode server outlived the daemon"
+
+
+def test_occupied_opencode_server_port_is_refused_not_reused(tmp_path: Path) -> None:
+    """An orphan already holding `server_port` is never adopted: the daemon stays up,
+    `/readyz` is not ready on `opencode_server`, and nothing was spawned.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as orphan:
+        orphan.bind(("127.0.0.1", 0))
+        orphan.listen()
+        server_port = int(orphan.getsockname()[1])
+
+        with _launch_server(
+            tmp_path, env=_opencode_server_env(tmp_path, server_port)
+        ) as srv:
+            response = httpx.get(f"{srv.base_url}/readyz", timeout=2.0)
+
+            assert response.status_code == 503
+            assert response.json()["checks"]["opencode_server"] is False
+            assert not (tmp_path / "serve.log").exists()

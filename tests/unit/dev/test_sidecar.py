@@ -298,3 +298,32 @@ def test_spawn_subprocess_sets_start_new_session_and_inherits_stdio(
     assert captured["start_new_session"] is True
     assert "stdout" not in captured
     assert "stderr" not in captured
+
+
+def test_log_messages_use_the_vector_label_by_default_and_a_custom_one_on_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    def _spawn(
+        argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None
+    ) -> ProcessHandle:
+        return FakeHandle()
+
+    default = _make_process(spawner=_spawn)
+    custom = SupervisedProcess(
+        argv=("opencode", "serve"),
+        env={},
+        liveness_delay_seconds=0.0,
+        shutdown_timeout_seconds=1.0,
+        spawner=_spawn,
+        sleeper=lambda _seconds: None,
+        label="opencode server",
+    )
+
+    with caplog.at_level(logging.INFO):
+        default.start()
+        custom.start()
+
+    assert "dev mode: vector sidecar started" in caplog.text
+    assert "opencode server started" in caplog.text

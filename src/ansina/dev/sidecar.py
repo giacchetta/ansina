@@ -71,7 +71,9 @@ class SupervisedProcess:
         shutdown_timeout_seconds: float,
         spawner: Spawner = _spawn_subprocess,
         sleeper: Sleeper = time.sleep,
+        label: str = "dev mode: vector sidecar",
     ) -> None:
+        self._label = label
         self._argv = tuple(argv)
         self._env = dict(env)
         self._cwd = cwd
@@ -111,17 +113,15 @@ class SupervisedProcess:
             if exit_code is None:
                 self._handle = handle
                 logger.info(
-                    "dev mode: vector sidecar started",
+                    f"{self._label} started",
                     extra={"pid": handle.pid, "attempt": attempt},
                 )
                 return True
             logger.warning(
-                "dev mode: vector sidecar died immediately after spawn",
+                f"{self._label} died immediately after spawn",
                 extra={"attempt": attempt, "exit_code": exit_code},
             )
-        logger.error(
-            "dev mode: vector sidecar failed to start after one retry, giving up"
-        )
+        logger.error(f"{self._label} failed to start after one retry, giving up")
         return False
 
     def _try_spawn(self, attempt: int) -> ProcessHandle | None:
@@ -129,7 +129,7 @@ class SupervisedProcess:
             return self._spawner(self._argv, env=self._env, cwd=self._cwd)
         except OSError:
             logger.exception(
-                "dev mode: failed to spawn vector sidecar", extra={"attempt": attempt}
+                f"{self._label}: failed to spawn", extra={"attempt": attempt}
             )
             return None
 
@@ -146,7 +146,7 @@ class SupervisedProcess:
             handle.wait(timeout=self._shutdown_timeout_seconds)
         except subprocess.TimeoutExpired:
             logger.warning(
-                "dev mode: vector sidecar did not exit in time, killing",
+                f"{self._label} did not exit in time, killing",
                 extra={"pid": handle.pid},
             )
             self._force_kill(handle)
@@ -156,7 +156,7 @@ class SupervisedProcess:
             # platform/timing. Nothing left to do either way.
             pass
         else:
-            logger.info("dev mode: vector sidecar stopped", extra={"pid": handle.pid})
+            logger.info(f"{self._label} stopped", extra={"pid": handle.pid})
 
     def _force_kill(self, handle: ProcessHandle) -> None:
         try:

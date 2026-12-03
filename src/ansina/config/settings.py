@@ -1145,6 +1145,16 @@ class OpencodeSettings(BaseModel):
     # from a cold boot.
     intake_paused_on_boot: bool = False
 
+    # The supervised `opencode serve` (`ansina.opencode.server`): a fixed loopback
+    # port — never a random one — so an occupied port (an orphan, a stale
+    # service) is a specific, visible refusal rather than something silently
+    # reused. 4096 is OpenCode's own `serve` default. The server's API must answer
+    # (authenticated `GET /api/info`) within `server_startup_timeout_seconds` or
+    # that attempt counts as failed (the child is stopped and retried with
+    # backoff). Its shutdown grace window is `shutdown_timeout_seconds` above.
+    server_port: int = Field(default=4096, ge=1024, le=65535)
+    server_startup_timeout_seconds: float = Field(default=30.0, gt=0)
+
     @model_validator(mode="after")
     def _validate_run_limits(self) -> OpencodeSettings:
         """Two cross-field invariants, same `TelemetrySettings.max_file_bytes

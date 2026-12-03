@@ -11,7 +11,7 @@ script rather than the real binary. Its directory is prepended to `PATH` by the
 test that uses it, the same way a real `opencode` install would be resolved via
 `shutil.which`.
 
-Answers exactly the three invocation shapes `ansina.opencode` actually makes:
+Answers exactly the four invocation shapes `ansina.opencode` actually makes:
 
 - `--version` -> a fixed version string on stdout, matching the prefix the test
   configures `[opencode] required_version_prefix` to.
@@ -24,6 +24,12 @@ Answers exactly the three invocation shapes `ansina.opencode` actually makes:
   events on stdout, then exits 0 — real output a real `OpencodeCliRunner.run()`
   parses through `ansina.opencode.events.parse_run_event` exactly as it would the
   real binary's.
+- `serve --hostname <h> --port <p>` -> a tiny HTTP server on that address, with
+  the real server's basic-auth + `GET /api/info` behavior, until SIGTERM/SIGINT,
+  then exits 0 (issue #88's supervised server). It appends one JSON line (`pid`,
+  `has_password`, the `OPENCODE_CONFIG_CONTENT` it was spawned with) to
+  `$FAKE_OPENCODE_SERVE_LOG` when set, so a test can prove which config the
+  long-lived server really got and kill it by pid.
 
 The `run` branch validates its own flags against an allow-list of what the real
 v2 CLI actually accepts (`--format`/`--session`/`--model`/`--agent`/`--continue`/
@@ -43,9 +49,13 @@ Not `pytest`-collected (no `test_*`/`*_test` name) — but, unlike `scripts/*.py
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import signal
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 _VERSION = "opencode v2.0.0-fake"
@@ -86,6 +96,81 @@ def _run_argv_is_valid(run_args: list[str]) -> str | None:
     return None
 
 
+_SERVE_FLAGS_WITH_VALUE = ("--hostname", "--port")
+
+
+def _serve_args(serve_args: list[str]) -> tuple[str, int] | str:
+    """`(hostname, port)` from the arguments after `serve`, or an error message —
+    mirroring the real CLI by rejecting any flag it does not have.
+    """
+    values: dict[str, str] = {}
+    i = 0
+    while i < len(serve_args):
+        flag = serve_args[i]
+        if flag not in _SERVE_FLAGS_WITH_VALUE or i + 1 >= len(serve_args):
+            return f"Unrecognized flag: {flag} in command opencode serve"
+        values[flag] = serve_args[i + 1]
+        i += 2
+    if "--port" not in values:
+        return "Missing --port in command opencode serve"
+    return values.get("--hostname", "127.0.0.1"), int(values["--port"])
+
+
+class _ServeHandler(BaseHTTPRequestHandler):
+    """Mirrors what the real v2 server does that Ansina relies on: `/api/*` is
+    behind HTTP basic auth (username `opencode`, password from
+    `OPENCODE_SERVER_PASSWORD`), `GET /api/info` answers 200 JSON when authorized
+    and 401 JSON otherwise. Measured against a real v2.1.4 binary.
+    """
+
+    def do_GET(self) -> None:
+        expected = (
+            "Basic "
+            + base64.b64encode(
+                f"opencode:{os.environ.get('OPENCODE_SERVER_PASSWORD', '')}".encode()
+            ).decode()
+        )
+        authorized = self.headers.get("Authorization") == expected
+        if self.path == "/api/info" and authorized:
+            status, body = 200, {"version": "2.0.0-fake", "pid": os.getpid()}
+        elif not authorized:
+            status, body = 401, {"_tag": "UnauthorizedError"}
+        else:
+            status, body = 404, {"_tag": "NotFound"}
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def _serve(hostname: str, port: int) -> int:
+    log_path = os.environ.get("FAKE_OPENCODE_SERVE_LOG")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as log:
+            config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
+            record = {
+                "pid": os.getpid(),
+                "config": config,
+                "has_password": bool(os.environ.get("OPENCODE_SERVER_PASSWORD")),
+            }
+            log.write(json.dumps(record) + "\n")
+    httpd = ThreadingHTTPServer((hostname, port), _ServeHandler)
+    # `shutdown()` blocks until `serve_forever()` returns, so it must not run in
+    # the signal handler on the serving thread.
+    stop = lambda _signum, _frame: threading.Thread(target=httpd.shutdown).start()  # noqa: E731
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    print(f"server listening on http://{hostname}:{port}", flush=True)
+    httpd.serve_forever()
+    httpd.server_close()
+    return 0
+
+
 def _debug_config() -> list[dict[str, Any]]:
     content = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
     rules: list[dict[str, str]] = []
@@ -119,6 +204,13 @@ def main(argv: list[str]) -> int:
         for event in _CANNED_EVENTS:
             print(json.dumps(event), flush=True)
         return 0
+
+    if argv and argv[0] == "serve":
+        parsed = _serve_args(argv[1:])
+        if isinstance(parsed, str):
+            print(f"ERROR\n  {parsed}", file=sys.stderr)
+            return 1
+        return _serve(*parsed)
 
     print(f"fake_opencode.py: unrecognized argv {argv!r}", file=sys.stderr)
     return 2

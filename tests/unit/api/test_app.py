@@ -943,3 +943,107 @@ def test_cors_real_request_exposes_request_id_and_retry_after(
     assert "X-Request-ID" in expose
     assert "Retry-After" in expose
     assert "x-request-id" in response.headers
+
+
+# --- issue #88: the supervised `opencode serve` --------------------------------
+
+
+class _StubOpencodeService:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+
+    def is_healthy(self) -> bool:
+        return True
+
+    async def stop(self) -> None:
+        self._events.append("opencode_stop")
+
+
+class _StubOpencodeServer:
+    def __init__(self, events: list[str], *, healthy: bool = True) -> None:
+        self._events = events
+        self._healthy = healthy
+
+    def is_healthy(self) -> bool:
+        return self._healthy
+
+    async def start(self) -> None:
+        self._events.append("server_start")
+
+    async def stop(self) -> None:
+        self._events.append("server_stop")
+
+
+def _opencode_settings(tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+    monkeypatch.setenv("ANSINA_OPENCODE__ENABLED", "true")
+    monkeypatch.setenv("ANSINA_OPENCODE__WORKSPACE_DIR", str(tmp_cwd / "workspace"))
+    monkeypatch.setenv("ANSINA_TELEMETRY__ENABLED", "true")
+    monkeypatch.setenv("ANSINA_TELEMETRY__SPOOL_DIR", str(tmp_cwd / "spool"))
+    return load_settings()
+
+
+def test_opencode_server_is_none_by_default(app: FastAPI) -> None:
+    assert app.state.opencode_server is None
+
+
+def test_opencode_server_factory_is_not_called_when_the_run_service_is_none(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed preflight (`opencode_factory` -> `None`) means no server either."""
+    settings = _opencode_settings(tmp_cwd, monkeypatch)
+    called: list[Settings] = []
+
+    def _server_factory(s: Settings, /) -> None:
+        called.append(s)
+
+    app = create_app(
+        settings,
+        opencode_factory=lambda _settings, *, db: None,
+        opencode_server_factory=_server_factory,
+    )
+
+    assert called == []
+    assert app.state.opencode_server is None
+
+
+def test_opencode_server_starts_registers_readiness_and_stops_before_the_run_service(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _opencode_settings(tmp_cwd, monkeypatch)
+    events: list[str] = []
+    server = _StubOpencodeServer(events)
+
+    app = create_app(
+        settings,
+        opencode_factory=lambda _settings, *, db: _StubOpencodeService(events),  # type: ignore[arg-type]
+        opencode_server_factory=lambda _settings: server,  # type: ignore[arg-type]
+    )
+
+    with TestClient(app) as client:
+        assert app.state.opencode_server is server
+        body = client.get("/readyz").json()
+        assert body["checks"]["opencode_server"] is True
+        assert events == ["server_start"]
+
+    assert events == ["server_start", "server_stop", "opencode_stop"]
+
+
+def test_readyz_is_not_ready_while_the_opencode_server_is_unhealthy(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _opencode_settings(tmp_cwd, monkeypatch)
+    events: list[str] = []
+
+    app = create_app(
+        settings,
+        opencode_factory=lambda _settings, *, db: _StubOpencodeService(events),  # type: ignore[arg-type]
+        opencode_server_factory=lambda _settings: _StubOpencodeServer(  # type: ignore[arg-type]
+            events, healthy=False
+        ),
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/readyz")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["opencode_server"] is False

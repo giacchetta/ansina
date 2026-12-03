@@ -1424,6 +1424,8 @@ def test_opencode_defaults(clean_env: None, tmp_cwd: Path) -> None:
     assert opencode.model == ""
     assert opencode.agent == ""
     assert opencode.auto_approve is True
+    assert opencode.server_port == 4096
+    assert opencode.server_startup_timeout_seconds == 30.0
 
     permission = opencode.permission
     assert permission.default == "deny"
@@ -1826,3 +1828,26 @@ def test_opencode_settings_disabled_accepts_direct_construction() -> None:
 
     assert settings.enabled is False
     assert isinstance(settings.permission, OpencodePermissionSettings)
+
+
+@pytest.mark.parametrize("port", [0, 80, 1023, 65536])
+def test_opencode_server_port_out_of_range_rejected(port: int) -> None:
+    with pytest.raises(ValidationError):
+        OpencodeSettings(server_port=port)
+
+
+def test_opencode_server_startup_timeout_must_be_positive() -> None:
+    with pytest.raises(ValidationError):
+        OpencodeSettings(server_startup_timeout_seconds=0)
+
+
+def test_opencode_server_settings_override_via_env(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__SERVER_PORT", "5055")
+    monkeypatch.setenv("ANSINA_OPENCODE__SERVER_STARTUP_TIMEOUT_SECONDS", "12.5")
+
+    settings = load_settings()
+
+    assert settings.opencode.server_port == 5055
+    assert settings.opencode.server_startup_timeout_seconds == 12.5

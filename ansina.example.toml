@@ -643,6 +643,23 @@ run_retention_days = 14
 # a cold boot.
 intake_paused_on_boot = false
 
+# Ansina supervises its own `opencode serve` (loopback only, 127.0.0.1 -- the
+# hostname is deliberately not configurable). It is started with the daemon,
+# restarted if it dies, and stopped (terminate, then kill) when the daemon stops,
+# so restarting Ansina after changing any setting (e.g. [opencode.permission]) is
+# what makes the server's effective config change. /readyz reports it as
+# `opencode_server`. A fixed port, not a random one: if something already holds
+# it (an orphaned opencode server, another process) Ansina REFUSES to start the
+# server -- it is logged and /readyz stays not-ready -- rather than reuse it, since
+# a reused process would serve stale config. 4096 is OpenCode's own `serve`
+# default; allowed range 1024-65535.
+server_port = 4096
+
+# How long a freshly spawned server has to answer an authenticated
+# GET /api/info on server_port before that attempt is counted as failed (the child is stopped and
+# retried with backoff). Its shutdown grace window is shutdown_timeout_seconds.
+server_startup_timeout_seconds = 30.0
+
 [opencode.permission]
 # The deny-by-default permission block rendered into the generated
 # opencode.json (and, as defense in depth, into the OPENCODE_CONFIG_CONTENT

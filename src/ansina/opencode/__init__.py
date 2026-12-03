@@ -36,6 +36,11 @@ from ansina.opencode.interventions import (
 from ansina.opencode.preflight import build_opencode_service
 from ansina.opencode.repository import OpencodeRun, OpencodeRunRepository
 from ansina.opencode.runner import AgentRunner, OpencodeCliRunner
+from ansina.opencode.server import (
+    OpencodeServer,
+    OpencodeServerFactory,
+    build_opencode_server,
+)
 from ansina.opencode.service import (
     OpencodeRunService,
     OpencodeRunServiceFactory,
@@ -84,6 +89,8 @@ __all__ = [
     "OpencodeRunRepository",
     "OpencodeRunService",
     "OpencodeRunServiceFactory",
+    "OpencodeServer",
+    "OpencodeServerFactory",
     "OpencodeTelemetryWriter",
     "RecentOutcomeCounts",
     "RunEvent",
@@ -95,6 +102,7 @@ __all__ = [
     "build_nudge_request",
     "build_opencode_env",
     "build_opencode_run_service",
+    "build_opencode_server",
     "build_opencode_service",
     "build_opencode_telemetry_writer",
     "build_retry_request",
