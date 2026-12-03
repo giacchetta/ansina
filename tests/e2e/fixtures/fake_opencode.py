@@ -53,6 +53,7 @@ import base64
 import json
 import os
 import signal
+import socketserver
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -148,6 +149,19 @@ class _ServeHandler(BaseHTTPRequestHandler):
         return
 
 
+class _NoDnsServer(ThreadingHTTPServer):
+    """`HTTPServer.server_bind()` calls `socket.getfqdn(host)`, a reverse-DNS lookup
+    that can stall for many seconds on macOS CI runners — long enough to hold up the
+    daemon's startup, which waits on this server's readiness. Skip it.
+    """
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 def _serve(hostname: str, port: int) -> int:
     log_path = os.environ.get("FAKE_OPENCODE_SERVE_LOG")
     if log_path:
@@ -159,7 +173,7 @@ def _serve(hostname: str, port: int) -> int:
                 "has_password": bool(os.environ.get("OPENCODE_SERVER_PASSWORD")),
             }
             log.write(json.dumps(record) + "\n")
-    httpd = ThreadingHTTPServer((hostname, port), _ServeHandler)
+    httpd = _NoDnsServer((hostname, port), _ServeHandler)
     # `shutdown()` blocks until `serve_forever()` returns, so it must not run in
     # the signal handler on the serving thread.
     stop = lambda _signum, _frame: threading.Thread(target=httpd.shutdown).start()  # noqa: E731
