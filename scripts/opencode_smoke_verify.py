@@ -39,7 +39,13 @@ _POLL_TIMEOUT_SECONDS = 60.0
 _POLL_INTERVAL_SECONDS = 0.5
 _ACTIVE_STATUSES = ("queued", "running")
 _TERMINAL_EVENTS = ("completed", "failed", "timeout", "cancelled")
-_PROMPT = "Say hello in exactly three words."
+# Forces exactly the thing issue #90 counts: a tool call. `read` is allowed by the
+# default `[opencode.permission]`, and the file is written into the workspace below.
+_FILE_NAME = "smoke-hello.txt"
+_PROMPT = (
+    f"Use your read tool to read the file {_FILE_NAME} in the working directory, "
+    "then reply with only its content."
+)
 
 
 def main() -> int:
@@ -65,6 +71,12 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    workspace = settings.opencode.workspace_dir
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / _FILE_NAME).write_text(
+        "hello from the smoke check\n", encoding="utf-8"
+    )
 
     submit = httpx.post(
         f"{base_url}/opencode/runs", json={"prompt": _PROMPT}, timeout=10.0
@@ -94,6 +106,21 @@ def main() -> int:
         )
         return 1
     print(f"Run {run_id!r} reached status={run_status!r}", file=sys.stderr)
+
+    run = httpx.get(f"{base_url}/opencode/runs/{run_id}", timeout=5.0).json()
+    print(
+        f"Counts: tool_call_count={run['tool_call_count']}, "
+        f"permission_denied_count={run['permission_denied_count']}, "
+        f"event_count={run['event_count']}",
+        file=sys.stderr,
+    )
+    if run["tool_call_count"] < 1:
+        print(
+            "FAIL: the prompt forced a tool call but tool_call_count is "
+            f"{run['tool_call_count']} (issue #90: counts must be real)",
+            file=sys.stderr,
+        )
+        return 1
 
     log_path = settings.telemetry.spool_dir / "opencode.jsonl"
     if not log_path.exists():

@@ -36,7 +36,7 @@ Current state only. Everything here is dev workflow; none of it ships in the dae
 
 ## Tests
 - `tests/unit/` mirrors `src/ansina/` 1:1 (one test module per source module); coverage `fail_under = 100`. `tui/tests/unit/` the same for `src/ansina_tui` at 100%.
-- `tests/e2e/`: black-box, launches `python -m ansina` as a subprocess, `--no-cov`. `tests/e2e/fixtures/fake_opencode.py` stands in for the real binary (answers `--version`, `debug config`, `run --format json`; rejects unknown flags like the real CLI).
+- `tests/e2e/`: black-box, launches `python -m ansina` as a subprocess, `--no-cov`. `tests/e2e/fixtures/fake_opencode.py` stands in for the real binary (answers `--version` and `serve`, with the supervised-server routes incl. `GET /api/config`; `FAKE_OPENCODE_LOOSE` makes the served config looser to prove the refusal).
 - Shared helpers are `conftest.py` **fixtures**, not importable modules (`tests/` has no `__init__.py`, `--import-mode=importlib`).
 - Real-binary / real-hardware / real-bucket behavior is verified by the hand-run `make` targets above, not CI.
 - Heart bench reports and soak output are gitignored (`docs/heart/bench/`, `docs/heart/soak/`).

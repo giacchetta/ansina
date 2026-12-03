@@ -33,9 +33,9 @@ could reintroduce the identical permission denial. Separately, OpenCode's
 documented precedence places managed config files and macOS managed
 preferences *above* even `OPENCODE_CONFIG_CONTENT` — redirecting `HOME` does
 not remove either from the merge chain, and neither lives at a path this
-module could read and account for directly. `ansina.opencode.preflight`'s own
-final check (re-reading the *effective*, fully-resolved permissions via
-`opencode debug config`) is what actually catches that second case; this
+module could read and account for directly. `ansina.opencode.permission_check`
+(re-reading the *effective*, fully-resolved permissions from the supervised
+server's own `GET /api/config`) is what actually catches that second case; this
 module's job is only to make the common case (an ordinary global config file)
 unreachable.
 """

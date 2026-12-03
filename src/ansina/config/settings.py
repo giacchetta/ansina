@@ -993,13 +993,13 @@ class OpencodeSettings(BaseModel):
     own `preflight`/`ensure_workspace`/`build_opencode_service` create no
     directory, write no file, and log nothing — the same "`None`/no-op when
     off" shape `[heart]`/`[brain]`/`[security.oidc]` already use. Issue #74
-    shipped this confinement foundation with no executor at all; issue #75's
-    `ansina.opencode.runner.OpencodeCliRunner` is the first thing that actually
-    spawns a real `opencode` child to do work, consuming `run_timeout_seconds`/
+    shipped this confinement foundation with no executor at all; the one executor
+    is `ansina.opencode.http_runner.OpencodeHttpRunner` (issue #89; issue #107
+    removed the `opencode run` CLI runner and its `runner` setting), which drives
+    the `opencode serve` Ansina supervises and consumes `run_timeout_seconds`/
     `shutdown_timeout_seconds`/`max_concurrent_runs`/`queue_max_depth`/
-    `max_prompt_chars`/`max_event_bytes`/`max_run_output_bytes`/`model`/`agent`/
-    `auto_approve` below — still wired into no route or tick-loop caller as of
-    that issue (see `ansina/opencode/`'s own module docstrings).
+    `max_prompt_chars`/`max_event_bytes`/`max_run_output_bytes`/`model`/`agent`
+    below.
 
     `workspace_dir` goes through the same `~`-expand-and-`.resolve()`
     `field_validator` as `DatabaseSettings.path`/`TelemetrySettings.spool_dir`,
@@ -1086,8 +1086,8 @@ class OpencodeSettings(BaseModel):
     run_timeout_seconds: float = Field(default=900.0, gt=0)
     shutdown_timeout_seconds: float = Field(default=10.0, gt=0)
     # Issue #75 — `asyncio.Semaphore(max_concurrent_runs)` bounds how many
-    # `opencode` children may actually be running at once; `queue_max_depth`
-    # bounds the total number of `OpencodeCliRunner.run()` calls admitted
+    # runs may actually be executing at once; `queue_max_depth`
+    # bounds the total number of `OpencodeHttpRunner.run()` calls admitted
     # (waiting on that semaphore, or already running) before a further call is
     # refused outright (`OpencodeBusyError`) rather than queued unboundedly.
     # `queue_max_depth >= max_concurrent_runs` is enforced below — a backlog
@@ -1114,18 +1114,12 @@ class OpencodeSettings(BaseModel):
     # these per call without changing this section's own configured default.
     model: str = ""
     agent: str = ""
-    # Issue #75 — maps to `opencode run --auto` ("auto-approve permissions
-    # that are not explicitly denied"). Defaults to `True`, not `False` like
-    # every other `[opencode]`/`[dev]`/`[telemetry]` `enabled` flag in this
-    # file: a headless, non-interactive run has nobody to answer a prompt
-    # `--auto` would otherwise leave standing — `ansina.opencode.preflight`'s
-    # own module docstring already reasons as if `--auto` is always passed
-    # ("a headless `--auto` run has nobody to answer a prompt, so even one
-    # surviving `'ask'` ... would hang a real run until its own timeout").
-    # The deny-by-default permission floor and the effective-permission
-    # preflight check are what actually confine the child; `--auto` only
-    # changes whether an already-resolved allow/deny needs a human to confirm
-    # it, which this deployment shape never has.
+    # Kept for the `/opencode/runs` request body and the telemetry/corpus fields
+    # that carry it, but it has no effect: `OpencodeHttpRunner` never answers a
+    # permission request. A headless run has nobody to answer a prompt, so the
+    # deny-by-default permission floor and the server-side effective-permission
+    # check (`ansina.opencode.permission_check`, which refuses any `ask`) are what
+    # actually confine the child.
     auto_approve: bool = True
     permission: OpencodePermissionSettings = Field(
         default_factory=OpencodePermissionSettings
@@ -1154,14 +1148,6 @@ class OpencodeSettings(BaseModel):
     # backoff). Its shutdown grace window is `shutdown_timeout_seconds` above.
     server_port: int = Field(default=4096, ge=1024, le=65535)
     server_startup_timeout_seconds: float = Field(default=30.0, gt=0)
-
-    # Issue #89 — which `AgentRunner` executes a run. `"cli"` (default) spawns one
-    # `opencode run` child per run (`OpencodeCliRunner`); `"http"` drives the
-    # supervised `opencode serve` above over HTTP + SSE (`OpencodeHttpRunner`), so
-    # it picks up Ansina's current config (the CLI path goes through OpenCode's
-    # auto-started shared service, which caches it). `"http"` needs the server to be
-    # healthy: while `/readyz` `opencode_server` is false, runs fail fast.
-    runner: Literal["cli", "http"] = "cli"
 
     @model_validator(mode="after")
     def _validate_run_limits(self) -> OpencodeSettings:

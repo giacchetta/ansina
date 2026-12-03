@@ -4,12 +4,14 @@ import asyncio
 import base64
 import json
 import logging
+import signal
 import socket
 import subprocess
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,6 +19,7 @@ from ansina.config import Settings, load_settings
 from ansina.dev.sidecar import ProcessHandle, SupervisedProcess
 from ansina.errors import OpencodeServerPortInUseError
 from ansina.opencode.env import build_opencode_env
+from ansina.opencode.proctree import ProcessIdentity
 from ansina.opencode.server import (
     LOOPBACK_HOST,
     OpencodeServer,
@@ -27,6 +30,8 @@ from ansina.opencode.server import (
     port_is_free,
     process_password,
 )
+from ansina.opencode.server_record import OpencodeServerRecordRepository, ServerRecord
+from ansina.storage.database import Database
 
 _PORT = 4321
 
@@ -84,24 +89,35 @@ class _FakeSpawner:
 
 
 class _Harness:
-    """A real `OpencodeServer` over a real `SupervisedProcess`, with fakes at every
-    seam: spawner, port probes, and an async `sleep` that advances a fake clock and
-    yields to the loop (no real waiting).
+    """A real `OpencodeServer` over a real `SupervisedProcess` and a real record
+    repository (SQLite), with fakes at every other seam: spawner, port/permission
+    probes, process-table lookups, signals, and an async `sleep` that advances a fake
+    clock and yields to the loop (no real waiting).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, db: Database) -> None:
         self.spawner = _FakeSpawner()
         self.port_free = True
         self.accepting = True
+        self.problems: list[str] = []
         self.now = 0.0
         self.sleeps: list[float] = []
         self.accept_calls = 0
+        self.permission_calls: list[tuple[int, str]] = []
+        self.refused_calls = 0
+        # pid -> identity of every process that "exists" for the fake `ps`.
+        self.live: dict[int, ProcessIdentity] = {}
+        self.descendants: dict[int, list[int]] = {}
+        self.signals: list[tuple[int, int]] = []
+        self.tree_kills: list[tuple[int, list[int]]] = []
+        self.ignore_sigterm = False
+        self.records = OpencodeServerRecordRepository(db)
         self.process = SupervisedProcess(
             argv=("opencode", "serve", "--hostname", LOOPBACK_HOST),
             env={"PATH": "/usr/bin"},
             liveness_delay_seconds=0.0,
             shutdown_timeout_seconds=1.0,
-            spawner=self.spawner,
+            spawner=self._spawn,
             sleeper=lambda _seconds: None,
             label="opencode server",
         )
@@ -110,11 +126,56 @@ class _Harness:
             port=_PORT,
             password="pw",
             startup_timeout_seconds=5.0,
+            shutdown_timeout_seconds=1.0,
+            records=self.records,
+            permission_problems=self._permission_problems,
+            on_refused=self._refused,
             port_is_free=lambda _port: self.port_free,
             api_is_ready=self._accepts,
+            identity_of=self.live.get,
+            descendants=lambda pid: self.descendants.get(pid, []),
+            signal_process=self._signal,
+            reap_tree=self._tree_kill,
             sleep=self._sleep,
+            blocking_sleep=self._blocking_sleep,
             clock=lambda: self.now,
+            now_iso=lambda: "2026-12-03T00:00:00.000Z",
         )
+
+    def _spawn(
+        self, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None
+    ) -> ProcessHandle:
+        handle = self.spawner(argv, env=env, cwd=cwd)
+        assert isinstance(handle, _FakeHandle)
+        self.live[handle.pid] = ProcessIdentity(
+            started=f"start-{handle.pid}", args="opencode serve"
+        )
+        return handle
+
+    def add_orphan(self, pid: int, *, identity: ProcessIdentity | None = None) -> None:
+        """A process left by a previous daemon, recorded in SQLite and alive."""
+        recorded = ProcessIdentity(started="orphan-start", args="opencode serve")
+        self.records.save(
+            ServerRecord(pid=pid, identity=recorded, port=_PORT, recorded_at="t")
+        )
+        self.live[pid] = identity or recorded
+
+    def _signal(self, pid: int, sig: int) -> None:
+        self.signals.append((pid, sig))
+        if not self.ignore_sigterm:
+            self.live.pop(pid, None)
+
+    def _tree_kill(self, pid: int, descendants: Sequence[int]) -> int:
+        self.tree_kills.append((pid, list(descendants)))
+        self.live.pop(pid, None)
+        return len(descendants)
+
+    def _permission_problems(self, port: int, password: str) -> list[str]:
+        self.permission_calls.append((port, password))
+        return list(self.problems)
+
+    def _refused(self) -> None:
+        self.refused_calls += 1
 
     def _accepts(self, _port: int, password: str) -> bool:
         assert password == "pw"
@@ -126,10 +187,13 @@ class _Harness:
         self.now += seconds
         await asyncio.sleep(0.001)
 
+    def _blocking_sleep(self, seconds: float) -> None:
+        self.now += seconds
+
 
 @pytest.fixture
-def harness() -> _Harness:
-    return _Harness()
+def harness(db: Database) -> _Harness:
+    return _Harness(db)
 
 
 async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
@@ -419,6 +483,212 @@ async def test_stop_is_idempotent_and_safe_before_start(harness: _Harness) -> No
     await harness.server.stop()
 
 
+# --- the permission check (issue #107) ------------------------------------------
+
+
+async def test_the_server_is_only_ready_after_its_permissions_were_checked(
+    harness: _Harness,
+) -> None:
+    await harness.server.start()
+    try:
+        assert harness.server.is_healthy() is True
+        assert harness.permission_calls == [(_PORT, "pw")]
+        assert harness.refused_calls == 0
+    finally:
+        await harness.server.stop()
+
+
+async def test_a_looser_than_configured_server_is_refused_and_kept_down(
+    harness: _Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness.problems = ["shell '*' allowed (configured deny)"]
+
+    with caplog.at_level(logging.ERROR):
+        await harness.server.start()
+    handle = harness.spawner.last
+    try:
+        assert harness.server.is_healthy() is False
+        assert handle.terminate_calls == 1 and handle.exit_code is not None
+        assert harness.refused_calls == 1
+        assert harness.records.load() is None
+        record = next(r for r in caplog.records if "refused" in r.message)
+        assert record.__dict__["problems"] == ["shell '*' allowed (configured deny)"]
+
+        # Fails closed for good: the monitor never relaunches it...
+        await asyncio.sleep(0.05)
+        assert len(harness.spawner.handles) == 1
+        # ...and even a direct relaunch attempt does not spawn anything.
+        assert await harness.server._launch() is False
+        assert len(harness.spawner.handles) == 1
+    finally:
+        await harness.server.stop()
+
+
+async def test_every_restart_is_checked_again(harness: _Harness) -> None:
+    await harness.server.start()
+    try:
+        harness.spawner.last.die(137)
+        await _until(lambda: len(harness.permission_calls) == 2)
+        await _until(harness.server.is_healthy)
+    finally:
+        await harness.server.stop()
+
+
+# --- the process record and crash recovery (issue #107) --------------------------
+
+
+async def test_the_started_server_is_recorded_and_stop_forgets_it(
+    harness: _Harness,
+) -> None:
+    await harness.server.start()
+    try:
+        record = harness.records.load()
+        assert record is not None
+        assert record.pid == harness.spawner.last.pid
+        assert record.identity == ProcessIdentity(
+            started=f"start-{record.pid}", args="opencode serve"
+        )
+        assert (record.port, record.recorded_at) == (
+            _PORT,
+            "2026-12-03T00:00:00.000Z",
+        )
+    finally:
+        await harness.server.stop()
+    assert harness.records.load() is None
+
+
+async def test_a_server_that_never_becomes_ready_leaves_no_record(
+    harness: _Harness,
+) -> None:
+    harness.accepting = False
+
+    await harness.server.start()
+    try:
+        assert harness.records.load() is None
+    finally:
+        await harness.server.stop()
+
+
+async def test_an_unreadable_process_identity_is_logged_and_nothing_is_recorded(
+    harness: _Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness.server._identity_of = lambda _pid: None
+
+    with caplog.at_level(logging.WARNING):
+        await harness.server.start()
+    try:
+        assert harness.server.is_healthy() is True
+        assert harness.records.load() is None
+        assert "could not read its process identity" in caplog.text
+    finally:
+        await harness.server.stop()
+
+
+async def test_the_orphan_a_crashed_daemon_left_is_reaped_before_the_port_check(
+    harness: _Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness.add_orphan(555)
+    harness.descendants[555] = [556, 557]
+    harness.port_free = False
+    harness.server._port_is_free = lambda _port: 555 not in harness.live
+
+    with caplog.at_level(logging.WARNING):
+        await harness.server.start()
+    try:
+        assert harness.signals == [(555, signal.SIGTERM)]
+        assert harness.tree_kills == [(555, [556, 557])]
+        assert "reaping the server a previous daemon left running" in caplog.text
+        # The port was free by then, so the new server really started and recorded.
+        assert harness.server.is_healthy() is True
+        record = harness.records.load()
+        assert record is not None and record.pid == harness.spawner.last.pid
+    finally:
+        await harness.server.stop()
+
+
+async def test_an_orphan_that_ignores_sigterm_is_killed_after_the_grace_window(
+    harness: _Harness,
+) -> None:
+    harness.add_orphan(555)
+    harness.ignore_sigterm = True
+
+    await harness.server.start()
+    try:
+        assert harness.tree_kills == [(555, [])]
+        # Waited the full shutdown window (1.0s of fake time) before the kill.
+        assert harness.now >= 1.0
+    finally:
+        await harness.server.stop()
+
+
+async def test_reaping_tolerates_an_orphan_that_vanishes_before_the_signal(
+    harness: _Harness,
+) -> None:
+    harness.add_orphan(555)
+
+    def _gone(_pid: int, _sig: int) -> None:
+        harness.live.pop(555, None)
+        raise ProcessLookupError
+
+    harness.server._signal_process = _gone
+
+    await harness.server.start()
+    try:
+        assert harness.server.is_healthy() is True
+        assert harness.records.load() is not None  # the NEW server's record
+    finally:
+        await harness.server.stop()
+
+
+async def test_a_recycled_pid_is_never_signalled(harness: _Harness) -> None:
+    """The recorded pid is alive but now belongs to an unrelated process: its start
+    time differs, so it is not ours and is left strictly alone.
+    """
+    harness.add_orphan(
+        555, identity=ProcessIdentity(started="a-later-start", args="vim notes.txt")
+    )
+
+    await harness.server.start()
+    try:
+        assert harness.signals == [] and harness.tree_kills == []
+        assert 555 in harness.live
+        assert harness.server.is_healthy() is True
+    finally:
+        await harness.server.stop()
+
+
+async def test_a_record_for_a_process_that_is_gone_is_just_dropped(
+    harness: _Harness,
+) -> None:
+    harness.add_orphan(555)
+    del harness.live[555]
+
+    await harness.server.start()
+    try:
+        assert harness.signals == [] and harness.tree_kills == []
+        record = harness.records.load()
+        assert record is not None and record.pid != 555
+    finally:
+        await harness.server.stop()
+
+
+async def test_a_stranger_on_the_port_is_refused_and_never_killed(
+    harness: _Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No record at all: whatever holds the port is not ours to touch."""
+    harness.port_free = False
+    harness.live[777] = ProcessIdentity(started="s", args="python -m http.server 4321")
+
+    with caplog.at_level(logging.ERROR):
+        await harness.server.start()
+    try:
+        assert harness.signals == [] and harness.tree_kills == []
+        assert harness.spawner.handles == []
+        assert "refusing to reuse" in caplog.text
+    finally:
+        await harness.server.stop()
+
+
 # --- real-socket probes --------------------------------------------------------
 
 
@@ -458,6 +728,10 @@ def test_a_bound_but_not_listening_socket_still_occupies_the_port() -> None:
 # --- build_opencode_server -----------------------------------------------------
 
 
+def _build(db: Database, settings: Settings, **kwargs: Any) -> OpencodeServer | None:
+    return build_opencode_server(settings, db=db, on_refused=lambda: None, **kwargs)
+
+
 def _settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
     monkeypatch.setenv("ANSINA_OPENCODE__ENABLED", "true")
     monkeypatch.setenv("ANSINA_OPENCODE__WORKSPACE_DIR", str(tmp_path / "workspace"))
@@ -469,13 +743,15 @@ def _settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Se
 
 
 def test_build_returns_none_when_opencode_is_disabled(
-    clean_env: None, tmp_cwd: Path
+    clean_env: None,
+    tmp_cwd: Path,
+    db: Database,
 ) -> None:
     spawner = _FakeSpawner()
 
     assert (
-        build_opencode_server(
-            load_settings(), which=lambda _name: "/bin/opencode", spawner=spawner
+        _build(
+            db, load_settings(), which=lambda _name: "/bin/opencode", spawner=spawner
         )
         is None
     )
@@ -487,11 +763,12 @@ def test_build_returns_none_when_the_binary_is_not_on_path(
     tmp_cwd: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    db: Database,
 ) -> None:
     settings = _settings(tmp_cwd, monkeypatch)
 
     with caplog.at_level(logging.WARNING):
-        server = build_opencode_server(settings, which=lambda _name: None)
+        server = _build(db, settings, which=lambda _name: None)
 
     assert server is None
     record = next(r for r in caplog.records if "not started" in r.message)
@@ -499,7 +776,10 @@ def test_build_returns_none_when_the_binary_is_not_on_path(
 
 
 async def test_build_spawns_loopback_only_with_the_rendered_env_and_workspace_cwd(
-    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    db: Database,
 ) -> None:
     settings = _settings(
         tmp_cwd,
@@ -508,8 +788,8 @@ async def test_build_spawns_loopback_only_with_the_rendered_env_and_workspace_cw
         ANSINA_OPENCODE__BINARY="opencode",
     )
     spawner = _FakeSpawner()
-    server = build_opencode_server(
-        settings, which=lambda _name: "/opt/bin/opencode", spawner=spawner
+    server = _build(
+        db, settings, which=lambda _name: "/opt/bin/opencode", spawner=spawner
     )
     assert server is not None
     server._port_is_free = lambda _port: True
@@ -536,17 +816,20 @@ async def test_build_spawns_loopback_only_with_the_rendered_env_and_workspace_cw
 
 
 def test_build_snapshots_the_config_so_a_new_setting_needs_a_new_server(
-    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    db: Database,
 ) -> None:
     """The acceptance criterion's mechanism: rendered config is captured at build
     time, and a rebuild (what an Ansina restart does) picks up the changed setting.
     """
     spawners = [_FakeSpawner(), _FakeSpawner()]
 
-    def _build(spawner: _FakeSpawner, **env: str) -> OpencodeServer:
+    def _server(spawner: _FakeSpawner, **env: str) -> OpencodeServer:
         settings = _settings(tmp_cwd, monkeypatch, **env)
-        server = build_opencode_server(
-            settings, which=lambda _name: "/bin/opencode", spawner=spawner
+        server = _build(
+            db, settings, which=lambda _name: "/bin/opencode", spawner=spawner
         )
         assert server is not None
         server._port_is_free = lambda _port: True
@@ -563,10 +846,10 @@ def test_build_snapshots_the_config_so_a_new_setting_needs_a_new_server(
         return permission
 
     async def _scenario() -> tuple[dict[str, object], dict[str, object]]:
-        before = await _spawned_permission(spawners[0], _build(spawners[0]))
+        before = await _spawned_permission(spawners[0], _server(spawners[0]))
         after = await _spawned_permission(
             spawners[1],
-            _build(spawners[1], ANSINA_OPENCODE__PERMISSION__BASH="deny"),
+            _server(spawners[1], ANSINA_OPENCODE__PERMISSION__BASH="deny"),
         )
         return before, after
 
@@ -580,7 +863,10 @@ def test_build_snapshots_the_config_so_a_new_setting_needs_a_new_server(
 
 
 def test_build_gives_the_server_the_process_password_in_its_env_only(
-    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    db: Database,
 ) -> None:
     """The real server invents (and prints!) its own password when not given one;
     Ansina supplies it instead, via env only — never argv, never the CLI env. It is
@@ -591,8 +877,8 @@ def test_build_gives_the_server_the_process_password_in_its_env_only(
     settings = _settings(tmp_cwd, monkeypatch)
 
     async def _spawn_once(spawner: _FakeSpawner) -> None:
-        server = build_opencode_server(
-            settings, which=lambda _name: "/bin/opencode", spawner=spawner
+        server = _build(
+            db, settings, which=lambda _name: "/bin/opencode", spawner=spawner
         )
         assert server is not None
         server._port_is_free = lambda _port: True
@@ -617,10 +903,12 @@ async def test_the_password_is_never_logged(
     tmp_cwd: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    db: Database,
 ) -> None:
     settings = _settings(tmp_cwd, monkeypatch)
     spawner = _FakeSpawner()
-    server = build_opencode_server(
+    server = _build(
+        db,
         settings,
         which=lambda _name: "/bin/opencode",
         spawner=spawner,

@@ -33,5 +33,6 @@ Current state only.
   - `0011` `heart_journal` brain_* columns
   - `0012` `opencode_runs`
   - `0013` `heart_journal` opencode_* columns
+  - `0014` `opencode_server_process` (single row `id = 1`: pid, `ps` start time, argv, port of the supervised server; crash-recovery proof of ownership)
 - `opencode_runs` is the one **mutable** status table (lifecycle `queued`/`running`/`succeeded`/`failed`/`timeout`/`cancelled`); every other table is append-only or a narrow snapshot. The append-only trace of a run is the `kind=opencode/` telemetry stream.
 - Add columns with plain `ALTER TABLE ... ADD COLUMN`; widening an existing CHECK needs the table-rebuild procedure.

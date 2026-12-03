@@ -1,22 +1,23 @@
-"""OpenCode as Ansina's confined, subprocess-driven executor ("Hands").
-Issue #74 shipped the foundation with no executor yet: confined workspace
-provisioning, generated per-run config, an allow-list child environment, and
-a logged-skip preflight. Issue #75's `ansina.opencode.runner.
-OpencodeCliRunner` is the first thing that spawns a real `opencode` child to
-do work — `build_opencode_service` below returns one, already constructed
-against the preflight-resolved binary, on a clean preflight pass;
-`preflight()` itself still only ever invokes the binary to answer a yes/no
-readiness question (`--version`, `debug config`), never to run a prompt.
+"""OpenCode as Ansina's confined executor ("Hands"). Issue #74 shipped the
+foundation: confined workspace provisioning, generated per-run config, an allow-list
+child environment, and a logged-skip preflight. The executor is
+`OpencodeHttpRunner` (issue #89), which drives the one `opencode serve` Ansina
+supervises (`OpencodeServer`, issues #88/#107); `build_opencode_service` returns it on
+a clean preflight pass.
 
-This is also where the "the daemon itself never shells out" invariant
+The only `opencode` processes this package starts are `opencode --version` (the
+preflight) and that one supervised `opencode serve`. Every other `opencode` command
+(`run`, `debug config`) is routed through OpenCode's own auto-started background
+service, a process Ansina does not own and cannot stop, so none is ever invoked
+(issue #107). `ps` is also run here (`ansina.opencode.proctree`) to snapshot and
+verify the server's process tree.
+
+This is where the "the daemon itself never shells out" invariant
 (`heart.eval.provenance`'s own module docstring, already narrowed to
-`ansina.dev`-at-boot — see `ansina.process.handles`'s own module docstring)
-is narrowed a second, differently-shaped way, named here rather than left
-implicit: issue #75 widens it to *runtime*, *repeated*, request- and
-tick-triggered subprocess use (`OpencodeCliRunner.run()`), confined to this
-package only. The two narrowings don't conflict — `ansina.dev` stays a
-one-time, boot-only exception; `ansina.opencode` is a second, independent
-exception with its own (wider) shape.
+`ansina.dev`-at-boot — see `ansina.process.handles`'s own module docstring) is
+narrowed a second, differently-shaped way, named here rather than left implicit:
+`ansina.opencode` may run the supervised server and the `ps` lookups around it, at
+runtime, confined to this package only.
 """
 
 from ansina.opencode.config import render_opencode_config
@@ -36,7 +37,7 @@ from ansina.opencode.interventions import (
 )
 from ansina.opencode.preflight import build_opencode_service
 from ansina.opencode.repository import OpencodeRun, OpencodeRunRepository
-from ansina.opencode.runner import AgentRunner, OpencodeCliRunner
+from ansina.opencode.runner import AgentRunner
 from ansina.opencode.server import (
     OpencodeServer,
     OpencodeServerFactory,
@@ -85,7 +86,6 @@ from ansina.opencode.workspace import ensure_workspace, isolated_home
 __all__ = [
     "AgentRunner",
     "OpencodeAction",
-    "OpencodeCliRunner",
     "OpencodeHttpRunner",
     "OpencodeRun",
     "OpencodeRunRepository",

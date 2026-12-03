@@ -220,7 +220,9 @@ def create_app(
     # config) means no server either. Spawns nothing here; the lifespan starts it.
     opencode_server: OpencodeServer | None = None
     if opencode is not None:
-        opencode_server = opencode_server_factory(resolved_settings)
+        opencode_server = opencode_server_factory(
+            resolved_settings, db=db, on_refused=opencode.pause_intake
+        )
 
     tick_loop: TickController | None = None
     if heart is not None and resolved_settings.heart.tick.enabled:
@@ -332,17 +334,18 @@ def create_app(
             if brain is not None:
                 await brain.aclose()
             # Issue #77: cancels every in-flight run and waits (bounded by
-            # `[opencode] shutdown_timeout_seconds`) for each one's own
-            # terminate->kill to finish — "no orphan opencode process survives a
-            # clean daemon exit." Stopped last among the four, right before
-            # `db.close()`, since `OpencodeRunService.stop()` itself still needs a
-            # live `db` to record each cancelled run's final status.
-            # Issue #88: the server stops before the run service (reverse of start-up
-            # order), terminate->kill bounded by `shutdown_timeout_seconds`.
-            if opencode_server is not None:
-                await opencode_server.stop()
+            # `[opencode] shutdown_timeout_seconds`) for each one to wind down.
+            # Issue #107: this now comes BEFORE the server stops — a cancelled
+            # HTTP run interrupts its session on the server, which must still be
+            # up to receive it. It still needs a live `db` to record each
+            # cancelled run's final status, so it stays ahead of `db.close()`.
             if opencode is not None:
                 await opencode.stop()
+            # Issue #88/#107: then the server — terminate, bounded wait, kill, plus
+            # its descendants, so "no orphan opencode process survives a clean
+            # daemon exit" holds for its tool processes too.
+            if opencode_server is not None:
+                await opencode_server.stop()
             db.close()
 
     app = FastAPI(

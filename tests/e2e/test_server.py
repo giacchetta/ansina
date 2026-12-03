@@ -1475,8 +1475,9 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
         # OIDC login state table (issue #43); (9,) = the login-throttle table (issue
         # #49); (10,) = the heart_journal table (issue #55); (11,) = the heart_journal
         # brain-outcome columns (issue #64); (12,) = the opencode_runs table (issue
-        # #77); (13,) = the heart_journal opencode-intervention columns (issue #79) —
-        # bump this alongside `storage/migrations/` whenever a new migration lands.
+        # #77); (13,) = the heart_journal opencode-intervention columns (issue #79);
+        # (14,) = the opencode_server_process table (issue #107) — bump this alongside
+        # `storage/migrations/` whenever a new migration lands.
         assert rows == [
             (1,),
             (2,),
@@ -1491,6 +1492,7 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
             (11,),
             (12,),
             (13,),
+            (14,),
         ]
 
     # Boot again against the same tmp_path (same ansina.toml, same db file).
@@ -1515,6 +1517,7 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
             (11,),
             (12,),
             (13,),
+            (14,),
         ]
 
 
@@ -1733,82 +1736,14 @@ def _fake_opencode_bin_dir(tmp_path: Path) -> Path:
     return bin_dir
 
 
-def test_opencode_run_submission_executes_against_a_fake_binary(
-    tmp_path: Path,
-) -> None:
-    """The milestone's own load-bearing property, proven against a real
-    subprocess rather than assumed: every run submitted via `POST
-    /opencode/runs` produces a `submitted` telemetry line *before the route
-    returns* — checked here by reading the spooled `opencode.jsonl` file
-    immediately after the submission response comes back, before any polling —
-    and the run itself actually executes against `tests/e2e/fixtures/
-    fake_opencode.py` (standing in for the real `opencode` binary neither CI leg
-    installs) all the way to a terminal `succeeded` status.
-    """
-    bin_dir = _fake_opencode_bin_dir(tmp_path)
-    spool_dir = tmp_path / "telemetry-spool"
-    workspace_dir = tmp_path / "opencode-workspace"
-    env = {
-        "ANSINA_SECURITY__ADMIN_USERNAME": _E2E_ADMIN_USERNAME,
-        "ANSINA_SECURITY__API_TOKEN": _E2E_TOKEN,
-        "ANSINA_OPENCODE__ENABLED": "true",
-        "ANSINA_OPENCODE__WORKSPACE_DIR": str(workspace_dir),
-        "ANSINA_OPENCODE__REQUIRED_VERSION_PREFIX": "opencode v2.",
-        "ANSINA_OPENCODE__SERVER_PORT": str(_free_port()),
-        "ANSINA_TELEMETRY__ENABLED": "true",
-        "ANSINA_TELEMETRY__SPOOL_DIR": str(spool_dir),
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-    }
-
-    with _launch_server(tmp_path, env=env) as srv:
-        headers = {"Authorization": f"Bearer {_E2E_TOKEN}"}
-        submit = httpx.post(
-            f"{srv.base_url}/opencode/runs",
-            headers=headers,
-            json={"prompt": "say hello"},
-        )
-        assert submit.status_code == 202
-        run_id = submit.json()["id"]
-
-        # Read back immediately — before any polling below — so this proves the
-        # ordering rather than assuming it.
-        opencode_log = spool_dir / "opencode.jsonl"
-        assert opencode_log.exists(), (
-            "no submitted telemetry line before the route returned"
-        )
-        lines = [json.loads(line) for line in opencode_log.read_text().splitlines()]
-        own_lines = [line for line in lines if line["run_id"] == run_id]
-        assert own_lines[0]["event"] == "submitted"
-
-        deadline = time.monotonic() + 15.0
-        status = "queued"
-        while time.monotonic() < deadline:
-            page = httpx.get(f"{srv.base_url}/opencode/runs/{run_id}", headers=headers)
-            status = page.json()["status"]
-            if status not in ("queued", "running"):
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail(f"run never reached a terminal status (last: {status!r})")
-
-    assert status == "succeeded"
-    final_lines = [
-        json.loads(line)
-        for line in opencode_log.read_text().splitlines()
-        if json.loads(line)["run_id"] == run_id
-    ]
-    events = [line["event"] for line in final_lines]
-    # submitted -> started -> (one run_event per canned fixture line) -> completed.
-    assert events == ["submitted", "started", "run_event", "run_event", "completed"]
-
-
 def test_opencode_http_runner_executes_against_the_fake_server(
     tmp_path: Path,
 ) -> None:
-    """Issue #89 against a real daemon boot: with `[opencode] runner = "http"` a run
-    submitted through `POST /opencode/runs` is driven over HTTP + SSE against the
-    supervised (fake) server — authenticated with the password Ansina generated —
-    and its events land in the `opencode` telemetry, exactly as the CLI runner's do.
+    """Issues #75/#77/#89 against a real daemon boot: a run submitted through `POST
+    /opencode/runs` is driven over HTTP + SSE against the supervised (fake) server —
+    authenticated with the password Ansina generated — and every submission produces
+    a `submitted` telemetry line *before the route returns*, with the run's events
+    landing in the `opencode` telemetry. The HTTP runner is the only runner.
     """
     server_port = _free_port()
     spool_dir = tmp_path / "telemetry-spool"
@@ -1816,7 +1751,6 @@ def test_opencode_http_runner_executes_against_the_fake_server(
         **_opencode_server_env(tmp_path, server_port),
         "ANSINA_SECURITY__ADMIN_USERNAME": _E2E_ADMIN_USERNAME,
         "ANSINA_SECURITY__API_TOKEN": _E2E_TOKEN,
-        "ANSINA_OPENCODE__RUNNER": "http",
     }
 
     with _launch_server(tmp_path, env=env) as srv:
@@ -1922,7 +1856,7 @@ def test_supervised_opencode_server_lifecycle_against_a_fake_binary(
             for line in (tmp_path / "serve.log").read_text().splitlines()
         ]
         assert len(spawns) == 1
-        # Same rendered config the CLI runner is handed, delivered to the server.
+        # The rendered config, delivered to the server.
         assert spawns[0]["config"]["permission"]["*"] == "deny"
         # Ansina supplied the server's password itself (the real one would
         # otherwise invent and print its own).
@@ -1961,3 +1895,91 @@ def test_occupied_opencode_server_port_is_refused_not_reused(tmp_path: Path) -> 
             assert response.status_code == 503
             assert response.json()["checks"]["opencode_server"] is False
             assert not (tmp_path / "serve.log").exists()
+
+
+def test_a_looser_than_configured_server_is_refused_and_intake_is_paused(
+    tmp_path: Path,
+) -> None:
+    """Issue #107: the permission check reads the *running server's* `/api/config`.
+    A server that serves looser rules than Ansina rendered is stopped, `/readyz`
+    `opencode_server` stays false, run intake is paused, and it is never relaunched.
+    """
+    server_port = _free_port()
+    env = {
+        **_opencode_server_env(tmp_path, server_port),
+        "ANSINA_SECURITY__ADMIN_USERNAME": _E2E_ADMIN_USERNAME,
+        "ANSINA_SECURITY__API_TOKEN": _E2E_TOKEN,
+        "ANSINA_OPENCODE__INHERIT_ENV_NAMES": json.dumps(
+            ["FAKE_OPENCODE_SERVE_LOG", "FAKE_OPENCODE_LOOSE"]
+        ),
+        "FAKE_OPENCODE_LOOSE": "1",
+    }
+
+    with _launch_server(tmp_path, env=env) as srv:
+        headers = {"Authorization": f"Bearer {_E2E_TOKEN}"}
+        deadline = time.monotonic() + 15.0
+        while not (tmp_path / "serve.log").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        # The server was spawned once, then refused: stopped, port released.
+        deadline = time.monotonic() + 15.0
+        while _port_accepts(server_port) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _port_accepts(server_port)
+
+        response = httpx.get(f"{srv.base_url}/readyz", timeout=2.0)
+        assert response.status_code == 503
+        assert response.json()["checks"]["opencode_server"] is False
+
+        submit = httpx.post(
+            f"{srv.base_url}/opencode/runs", headers=headers, json={"prompt": "hi"}
+        )
+        assert submit.status_code != 202
+
+        time.sleep(3.0)  # well past the monitor's restart cadence
+        spawns = (tmp_path / "serve.log").read_text().splitlines()
+        assert len(spawns) == 1, "a refused server must not be relaunched"
+
+
+def test_a_crashed_daemons_orphaned_server_is_reaped_by_the_next_boot(
+    tmp_path: Path,
+) -> None:
+    """Issue #107, with real processes: SIGKILL the daemon (no clean shutdown), and
+    its `opencode serve` is left running, holding the port. The next daemon boot
+    recognises *that exact process* from its SQLite record, terminates it, and
+    starts its own server on the same port, instead of refusing forever.
+    """
+    server_port = _free_port()
+    env = _opencode_server_env(tmp_path, server_port)
+
+    with _launch_server(tmp_path, env=env) as first:
+        _wait_for_ready(first.base_url)
+        orphan_pid = json.loads((tmp_path / "serve.log").read_text().splitlines()[0])[
+            "pid"
+        ]
+        first.process.kill()  # an unclean death: nothing gets to stop the server
+        first.process.wait(timeout=5)
+
+    assert _pid_is_running(orphan_pid), "the server should have outlived its daemon"
+    assert _port_accepts(server_port)
+
+    with _launch_server(tmp_path, env=env) as second:
+        assert _wait_for_ready(second.base_url)["opencode_server"] is True
+        spawns = [
+            json.loads(line)
+            for line in (tmp_path / "serve.log").read_text().splitlines()
+        ]
+        assert len(spawns) == 2
+        assert spawns[1]["pid"] != orphan_pid
+        assert not _pid_is_running(orphan_pid), "the orphan was not reaped"
+
+    deadline = time.monotonic() + 10.0
+    while _port_accepts(server_port) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _port_accepts(server_port)
+
+
+def _pid_is_running(pid: int) -> bool:
+    state = subprocess.run(  # fixed argv, no shell
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")

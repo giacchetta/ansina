@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from ansina.logging import get_logger
 from ansina.process.handles import ProcessHandle, Sleeper, Spawner, spawn_subprocess
+from ansina.process.tree import kill_tree
 
 logger = get_logger(__name__)
 
@@ -72,6 +73,7 @@ class SupervisedProcess:
         spawner: Spawner = _spawn_subprocess,
         sleeper: Sleeper = time.sleep,
         label: str = "dev mode: vector sidecar",
+        descendants: Callable[[int], Sequence[int]] | None = None,
     ) -> None:
         self._label = label
         self._argv = tuple(argv)
@@ -81,6 +83,7 @@ class SupervisedProcess:
         self._shutdown_timeout_seconds = shutdown_timeout_seconds
         self._spawner = spawner
         self._sleeper = sleeper
+        self._descendants = descendants
         self._handle: ProcessHandle | None = None
 
     @property
@@ -136,11 +139,18 @@ class SupervisedProcess:
     def stop(self) -> None:
         """Idempotent: `terminate()` -> bounded wait -> `kill()`. Safe to call with
         no child ever having started, or twice in a row — `stop()` never raises.
+
+        With `descendants` given, the child's descendants are looked up *before* it is
+        signalled (afterwards they are re-parented and untraceable) and, once it is
+        gone, every one still alive is killed along with the child's process group:
+        the child's own tool processes can sit in their own session, where neither
+        `terminate()` nor a group signal reaches them.
         """
         handle = self._handle
         if handle is None:
             return
         self._handle = None
+        survivors = self._snapshot_descendants(handle.pid)
         try:
             handle.terminate()
             handle.wait(timeout=self._shutdown_timeout_seconds)
@@ -157,6 +167,27 @@ class SupervisedProcess:
             pass
         else:
             logger.info(f"{self._label} stopped", extra={"pid": handle.pid})
+        self._kill_tree(handle.pid, survivors)
+
+    def _snapshot_descendants(self, pid: int) -> list[int]:
+        if self._descendants is None:
+            return []
+        try:
+            return list(self._descendants(pid))
+        except Exception:
+            logger.exception(f"{self._label}: could not list descendants")
+            return []
+
+    def _kill_tree(self, pid: int, descendants: Sequence[int]) -> None:
+        """Only runs when `descendants` was configured: see `kill_tree`."""
+        if self._descendants is None:
+            return
+        killed = kill_tree(pid, descendants)
+        if killed:
+            logger.warning(
+                f"{self._label}: killed leftover descendant processes",
+                extra={"pid": pid, "count": killed},
+            )
 
     def _force_kill(self, handle: ProcessHandle) -> None:
         try:

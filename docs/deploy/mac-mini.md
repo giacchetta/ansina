@@ -75,7 +75,7 @@ make remote-preflight
 
 It runs the daemon's real Vector and OpenCode `preflight()` against the deploy checkout
 and prints a pass/fail per check, the external commands run (`vector validate`,
-`opencode --version`, `opencode debug config`) with exit codes, and a final verdict per
+`opencode --version`) with exit codes, and a final verdict per
 component. Exit status is non-zero if either is skipped. Without it a failed check is
 only a logged skip and the service starts with the sidecar or executor missing.
 

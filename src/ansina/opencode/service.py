@@ -420,7 +420,7 @@ class OpencodeRunService:
         """Lifespan shutdown: cancels every tracked task and waits for them, bounded
         by `[opencode] shutdown_timeout_seconds` — the issue's own AC ("no orphan
         opencode process survives a clean daemon exit"). Each task's own
-        `OpencodeCliRunner.run()` is what actually terminates->kills its child on
+        `OpencodeHttpRunner.run()` is what actually terminates->kills its child on
         cancellation (see that module's own `_finish`); this method's job is only to
         make sure every task is actually asked to do that, and given time to finish.
         """
@@ -510,15 +510,10 @@ class OpencodeRunService:
             # implementation time (see `ansina.opencode.interventions`'s own
             # module docstring for the full finding): a real compact entry
             # point does exist — `POST /api/session/{id}/compact` on the HTTP
-            # API `opencode serve` exposes — but there is no CLI subcommand or
-            # flag for it at all (confirmed against `opencode --help` and every
-            # subcommand's own `--help`), so it is unreachable from the
-            # one-shot `opencode run` subprocess model `OpencodeCliRunner`
-            # uses. Wiring it would mean a second, server-based adapter
-            # (`AgentRunner`'s own module docstring already anticipates
-            # exactly this: "a future `opencode serve` + httpx adapter is a
-            # pure append") — out of scope for this issue, so this ships a
-            # documented `unsupported` no-op rather than a silent gap. An
+            # API `opencode serve` exposes — but nothing wires `COMPACT` to
+            # it (the CLI never had a flag for it, and `OpencodeHttpRunner`
+            # does not call it), so this ships a documented `unsupported`
+            # no-op rather than a silent gap. An
             # attempted-but-unsupported intervention still counts against the
             # run.
             await anyio.to_thread.run_sync(
@@ -526,9 +521,8 @@ class OpencodeRunService:
             )
             outcome = (
                 "unsupported",
-                "opencode has no CLI entry point for compact (only "
-                "POST /api/session/{id}/compact over its HTTP API, which "
-                "OpencodeCliRunner's one-shot subprocess model cannot reach)",
+                "compact is not wired: opencode exposes it only as "
+                "POST /api/session/{id}/compact, which no Ansina runner calls",
             )
         else:  # pragma: no cover - ESCALATE_TO_BRAIN never reaches this method
             raise AssertionError(

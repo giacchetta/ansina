@@ -96,8 +96,8 @@ def _render_edit_permission(settings: Settings) -> str | dict[str, str]:
     practice the tool's own `path` input varies between absolute and relative
     across calls — an absolute-rooted pattern can never match a relative
     input, or vice versa. A bare `"**"` is both correct and sufficient: `cwd`
-    is always `opencode.workspace_dir` for every real spawn
-    (`ansina.opencode.runner.OpencodeCliRunner._run_one`), so "everything
+    is always `opencode.workspace_dir` for the supervised server
+    (`ansina.opencode.server.build_opencode_server`), so "everything
     reachable via a relative path from here" already *is* "everything inside
     the workspace." `edit` is also confirmed (both from OpenCode's own docs
     and from a real `"Permission denied: edit"` error on a real `write` tool

@@ -116,7 +116,7 @@ def opencode_app(
     return create_app(
         settings,
         opencode_factory=_factory,
-        opencode_server_factory=lambda _settings: None,
+        opencode_server_factory=lambda _settings, **_kw: None,
     )
 
 
@@ -299,7 +299,7 @@ def test_submit_run_refuses_an_oversized_prompt(
     app = create_app(
         settings,
         opencode_factory=_factory,
-        opencode_server_factory=lambda _settings: None,
+        opencode_server_factory=lambda _settings, **_kw: None,
     )
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.post(
@@ -507,7 +507,7 @@ def test_cancel_an_inflight_run_succeeds(
     app = create_app(
         settings,
         opencode_factory=_factory,
-        opencode_server_factory=lambda _settings: None,
+        opencode_server_factory=lambda _settings, **_kw: None,
     )
 
     with TestClient(app, raise_server_exceptions=False) as client:

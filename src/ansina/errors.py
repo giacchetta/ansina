@@ -98,14 +98,14 @@ class TelemetryError(AnsinaError):
 
 class OpencodeError(AnsinaError):
     """The OpenCode-hosted executor ("Hands") failed. See `ansina.opencode`
-    (issue #74's foundation, issue #75's `AgentRunner`/`OpencodeCliRunner`).
+    (issue #74's foundation, issue #75's `AgentRunner`, `OpencodeHttpRunner`).
     """
 
     code: ClassVar[str] = "ansina.opencode.error"
 
 
 class OpencodeUnavailableError(OpencodeError):
-    """`OpencodeCliRunner.run()` was called on a runner with no resolved
+    """`OpencodeHttpRunner.run()` was called on a runner with no resolved
     `opencode_path` — in practice unreachable once `build_opencode_service`
     (`ansina.opencode.preflight`) is the only real constructor, since it never
     hands out a runner on a failed preflight; kept as a defensive, never-
@@ -132,7 +132,7 @@ class OpencodeServerPortInUseError(OpencodeError):
 
 class OpencodeBusyError(OpencodeError):
     """`[opencode] queue_max_depth` would be exceeded by admitting this call.
-    Raised synchronously at the top of `OpencodeCliRunner.run()`, before any
+    Raised synchronously at the top of `OpencodeHttpRunner.run()`, before any
     subprocess is spawned — the one case issue #75's own acceptance criteria
     describe as refused "at the port," the explicit exception to `run()`'s
     otherwise-never-raises-after-invocation rule. Issue #77's
@@ -151,7 +151,7 @@ class OpencodeBusyError(OpencodeError):
 class OpencodeRunFailedError(OpencodeError):
     """A run request was rejected before any subprocess was spawned — today,
     only a `request.prompt` longer than `[opencode] max_prompt_chars`. Raised
-    synchronously at the top of `OpencodeCliRunner.run()`, the same
+    synchronously at the top of `OpencodeHttpRunner.run()`, the same
     admission-control phase `OpencodeBusyError` occupies; once a subprocess is
     actually spawned (or its spawn is attempted), every failure resolves into
     a terminal `RunOutcome` instead (`ansina.opencode.events`), never a raise.

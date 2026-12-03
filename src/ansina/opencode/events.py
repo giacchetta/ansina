@@ -32,7 +32,7 @@ the enum and the pure, `None`-returning parser (the issue's own "Reuses"
 section names that module explicitly): `parse_run_event` never logs, never
 raises, and never defaults a class the way `heart.tick.decision.
 parse_decision` does, because this module does not own the "how do we handle
-a line that doesn't parse" policy — `ansina.opencode.runner.OpencodeCliRunner`
+a line that doesn't parse" policy — `ansina.opencode.http_runner.OpencodeHttpRunner`
 does, counting a `None` result as skipped rather than fatal.
 """
 
@@ -128,7 +128,7 @@ class RunRequest:
     """Everything one `AgentRunner.run()` call needs. `model`/`agent`/
     `auto_approve` are per-call overrides of `[opencode] model`/`agent`/
     `auto_approve` — `None` (the default for each) means "use the configured
-    value," not "omit the flag"; `ansina.opencode.runner.OpencodeCliRunner` is
+    value," not "omit the flag"; `ansina.opencode.http_runner.OpencodeHttpRunner` is
     what resolves that fallback, not this dataclass.
 
     `session_id`/`continue_last`/`fork` mirror `opencode run`'s own

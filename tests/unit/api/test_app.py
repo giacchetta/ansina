@@ -671,7 +671,22 @@ def test_lifespan_migrates_and_closes_the_database(app: FastAPI) -> None:
             .execute("SELECT version FROM schema_version")
             .fetchall()
         )
-        assert [row[0] for row in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        assert [row[0] for row in rows] == [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+        ]
 
     # Outside the `with` block, lifespan shutdown has run — the database is closed.
     with pytest.raises(StorageError, match="after close"):
@@ -955,6 +970,9 @@ class _StubOpencodeService:
     def is_healthy(self) -> bool:
         return True
 
+    def pause_intake(self) -> None:
+        self._events.append("pause_intake")
+
     async def stop(self) -> None:
         self._events.append("opencode_stop")
 
@@ -993,7 +1011,7 @@ def test_opencode_server_factory_is_not_called_when_the_run_service_is_none(
     settings = _opencode_settings(tmp_cwd, monkeypatch)
     called: list[Settings] = []
 
-    def _server_factory(s: Settings, /) -> None:
+    def _server_factory(s: Settings, /, **_kwargs: object) -> None:
         called.append(s)
 
     app = create_app(
@@ -1006,7 +1024,35 @@ def test_opencode_server_factory_is_not_called_when_the_run_service_is_none(
     assert app.state.opencode_server is None
 
 
-def test_opencode_server_starts_registers_readiness_and_stops_before_the_run_service(
+def test_a_refused_opencode_server_pauses_the_run_services_intake(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #107: the server is built with the run service's `pause_intake` as its
+    refusal callback, and with the daemon's own database for its process record.
+    """
+    settings = _opencode_settings(tmp_cwd, monkeypatch)
+    events: list[str] = []
+    seen: dict[str, object] = {}
+
+    def _server_factory(s: Settings, /, *, db: object, on_refused: object) -> object:
+        seen["db"] = db
+        seen["on_refused"] = on_refused
+        return _StubOpencodeServer(events)
+
+    app = create_app(
+        settings,
+        opencode_factory=lambda _settings, *, db: _StubOpencodeService(events),  # type: ignore[arg-type]
+        opencode_server_factory=_server_factory,  # type: ignore[arg-type]
+    )
+
+    assert seen["db"] is not None
+    assert callable(seen["on_refused"])
+    seen["on_refused"]()
+    assert events == ["pause_intake"]
+    assert app.state.opencode_server is not None
+
+
+def test_opencode_server_starts_registers_readiness_and_stops_after_the_run_service(
     clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = _opencode_settings(tmp_cwd, monkeypatch)
@@ -1016,7 +1062,7 @@ def test_opencode_server_starts_registers_readiness_and_stops_before_the_run_ser
     app = create_app(
         settings,
         opencode_factory=lambda _settings, *, db: _StubOpencodeService(events),  # type: ignore[arg-type]
-        opencode_server_factory=lambda _settings: server,  # type: ignore[arg-type]
+        opencode_server_factory=lambda _settings, **_kw: server,  # type: ignore[arg-type]
     )
 
     with TestClient(app) as client:
@@ -1025,7 +1071,9 @@ def test_opencode_server_starts_registers_readiness_and_stops_before_the_run_ser
         assert body["checks"]["opencode_server"] is True
         assert events == ["server_start"]
 
-    assert events == ["server_start", "server_stop", "opencode_stop"]
+    # The run service stops first (issue #107): a cancelled HTTP run interrupts its
+    # session on the server, which must still be up to receive that.
+    assert events == ["server_start", "opencode_stop", "server_stop"]
 
 
 def test_readyz_is_not_ready_while_the_opencode_server_is_unhealthy(
@@ -1037,7 +1085,7 @@ def test_readyz_is_not_ready_while_the_opencode_server_is_unhealthy(
     app = create_app(
         settings,
         opencode_factory=lambda _settings, *, db: _StubOpencodeService(events),  # type: ignore[arg-type]
-        opencode_server_factory=lambda _settings: _StubOpencodeServer(  # type: ignore[arg-type]
+        opencode_server_factory=lambda _settings, **_kw: _StubOpencodeServer(  # type: ignore[arg-type]
             events, healthy=False
         ),
     )

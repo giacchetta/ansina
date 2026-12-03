@@ -1,8 +1,8 @@
 """`AdmissionGate` — the admission control every `AgentRunner` adapter shares.
 
-Extracted from `OpencodeCliRunner` (issue #75) when `OpencodeHttpRunner` (issue #89)
-arrived, so "how many runs may be in flight, and how many may wait" is one
-implementation rather than two that could drift apart.
+Extracted from the original CLI runner (issue #75, since removed by #107) when
+`OpencodeHttpRunner` (issue #89) arrived, so "how many runs may be in flight, and
+how many may wait" is one implementation rather than two that could drift apart.
 
 `max_concurrent_runs` bounds how many runs may actually be executing at once (an
 `asyncio.Semaphore`); `queue_max_depth` bounds the total number admitted at all —

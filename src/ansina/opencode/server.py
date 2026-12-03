@@ -1,25 +1,39 @@
-"""`OpencodeServer` — Ansina supervises its own `opencode serve`. See issue #88.
+"""`OpencodeServer` — Ansina supervises its own `opencode serve`. See issues #88, #107.
 
-Why this exists: without it, `opencode run` auto-spawns a shared `opencode serve
---service` that reads `OPENCODE_CONFIG_CONTENT` once, at spawn, and serves that
-config forever — a settings change silently never takes effect, and OpenCode's own
-service CLI can't see an auto-started instance to stop it. Here the daemon owns the
-server's whole lifecycle instead: it is spawned at boot with the same allow-list
-environment and rendered config the CLI runner uses (`build_opencode_env`,
-`isolate_home`, `cwd=workspace_dir`), restarted if it dies, and stopped
-(terminate -> bounded wait -> kill) at shutdown — so restarting Ansina is what makes
-a changed permission setting effective.
+Why it exists, and why it is the *only* `opencode` process Ansina runs: every other
+`opencode` command (`opencode run`, `opencode debug config`) is routed through
+OpenCode's own auto-started background service (`opencode serve --service`), one per
+`HOME` on a fixed port, which resolves config once, outlives Ansina and was never
+ours to stop. Ansina therefore never runs those: runs go over HTTP to this server
+(`OpencodeHttpRunner`) and the effective-permission check reads this server's
+`GET /api/config`. The daemon owns the server's whole lifecycle: spawned at boot with
+the allow-list environment and rendered config (`build_opencode_env`, isolated `HOME`,
+`cwd=workspace_dir`), restarted if it dies, and stopped at shutdown, so restarting
+Ansina is what makes a changed permission setting effective.
 
-Built on `ansina.dev.sidecar.SupervisedProcess` (the Vector pattern: spawn, liveness
-delay, terminate->kill stop), which this module adds three things to:
+Built on `ansina.dev.sidecar.SupervisedProcess` (spawn, liveness delay, terminate->kill
+stop), to which this module adds:
 
-- a **pre-spawn free-port check** — the port is fixed (`[opencode] server_port`), so
-  an occupied one is an orphan or a stranger and is refused with a specific error
-  (`OpencodeServerPortInUseError`, logged), never silently reused;
+- **a tree kill on stop**: the server's tool processes run in sessions of their own
+  (measured on v2.1.4), where neither a terminate nor a group signal reaches them, so
+  stop snapshots the descendants first and kills them too;
+- **crash recovery**: the started server's pid, start time and argv are recorded in
+  SQLite (`opencode_server_process`); a daemon that died uncleanly leaves the server
+  running on its port, and the next boot reaps *that exact process* (identity
+  re-verified against `ps`, so a recycled pid is never touched) before the port check.
+  Something on the port that is not our recorded server is still refused, never
+  reused and never killed;
+- a **pre-spawn free-port check** — the port is fixed (`[opencode] server_port`), so an
+  occupied one is a stranger and is refused with a specific error
+  (`OpencodeServerPortInUseError`, logged);
 - a **readiness wait** — a spawn only counts once the child answers an authenticated
   `GET /api/info` with 200 within `[opencode] server_startup_timeout_seconds`. (A bare
-  TCP accept is not enough: measured against a real v2.1.4 binary it precedes the API
-  answering by ~80ms, and it would not prove the credential below was accepted.);
+  TCP accept precedes the API answering by ~80ms on v2.1.4);
+- a **permission check** — once ready, `GET /api/config` must show effective
+  permissions no looser than what Ansina rendered. It **fails closed**: a looser or
+  unreadable answer stops the server, keeps `/readyz` `opencode_server` false, pauses
+  run intake and stops the monitor from restarting it (a fresh process from the same
+  inputs would answer the same);
 - a **monitor task** that restarts a dead server, with exponential backoff while it
   keeps failing so a crash loop or a port that stays occupied cannot spam the log.
 
@@ -30,12 +44,10 @@ itself the server invents a password per start and **prints it to stdout** — w
 is the daemon's own stdout (launchd's log file). So Ansina generates the password
 itself (`secrets.token_urlsafe`, once per daemon process, held only in memory), hands
 it to the child as `OPENCODE_SERVER_PASSWORD` (which stops the server printing one), and
-never puts it in argv, a log line, or the CLI runner's environment.
+never puts it in argv or a log line.
 
-Like the Vector sidecar, a failure here never takes the daemon down (the CLI runner
-does not depend on the server): the failure is logged and `/readyz`'s
-`opencode_server` check stays `false`, which is the operator-visible signal. The
-`AgentRunner` the CLI path uses is untouched by this module.
+Like the Vector sidecar, a failure here never takes the daemon down: it is logged and
+`/readyz`'s `opencode_server` check stays `false`, the operator-visible signal.
 """
 
 from __future__ import annotations
@@ -43,24 +55,40 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import http.client
+import os
 import secrets
 import shutil
+import signal
 import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from functools import cache
 from pathlib import Path
 from typing import Protocol
 
 import anyio.to_thread
 
+from ansina.auth.clock import iso, utc_now
 from ansina.config.settings import Settings
 from ansina.dev.sidecar import SupervisedProcess
 from ansina.errors import OpencodeServerPortInUseError
 from ansina.logging import get_logger
 from ansina.opencode.env import build_opencode_env
+from ansina.opencode.permission_check import check_server_permissions
+from ansina.opencode.proctree import (
+    IdentityLookup,
+    descendants_of,
+    process_identity,
+)
+from ansina.opencode.server_record import (
+    OpencodeServerRecordRepository,
+    ServerRecord,
+)
 from ansina.process.handles import Spawner, spawn_subprocess
+from ansina.process.tree import kill_tree
+from ansina.storage.database import Database
 
 logger = get_logger(__name__)
 
@@ -82,6 +110,8 @@ _LIVENESS_DELAY_SECONDS = 0.5
 _RESTART_BACKOFF_INITIAL_SECONDS = 1.0
 _RESTART_BACKOFF_MAX_SECONDS = 30.0
 _PROBE_TIMEOUT_SECONDS = 0.5
+# How often the reaper re-checks that a SIGTERMed orphan has gone.
+_REAP_POLL_INTERVAL_SECONDS = 0.1
 
 
 @cache
@@ -99,8 +129,12 @@ def process_password() -> str:
 
 PortProbe = Callable[[int], bool]
 ReadyProbe = Callable[[int, str], bool]
+# `(port, password) -> reasons to refuse the server`; empty means it is acceptable.
+PermissionProbe = Callable[[int, str], Sequence[str]]
 Sleep = Callable[[float], Awaitable[None]]
 Clock = Callable[[], float]
+BlockingSleep = Callable[[float], None]
+Signaller = Callable[[int, int], None]
 
 
 def accepts_connections(port: int) -> bool:
@@ -177,20 +211,41 @@ class OpencodeServer:
         port: int,
         password: str,
         startup_timeout_seconds: float,
+        shutdown_timeout_seconds: float,
+        records: OpencodeServerRecordRepository,
+        permission_problems: PermissionProbe,
+        on_refused: Callable[[], None],
         port_is_free: PortProbe = port_is_free,
         api_is_ready: ReadyProbe = api_is_ready,
+        identity_of: IdentityLookup = process_identity,
+        descendants: Callable[[int], Sequence[int]] = descendants_of,
+        signal_process: Signaller = os.kill,
+        reap_tree: Callable[[int, Sequence[int]], int] = kill_tree,
         sleep: Sleep = asyncio.sleep,
+        blocking_sleep: BlockingSleep = time.sleep,
         clock: Clock = time.monotonic,
+        now_iso: Callable[[], str] = lambda: iso(utc_now()),
     ) -> None:
         self._process = process
         self._port = port
         self._password = password
         self._startup_timeout_seconds = startup_timeout_seconds
+        self._shutdown_timeout_seconds = shutdown_timeout_seconds
+        self._records = records
+        self._permission_problems = permission_problems
+        self._on_refused = on_refused
         self._port_is_free = port_is_free
         self._api_is_ready = api_is_ready
+        self._identity_of = identity_of
+        self._descendants = descendants
+        self._signal_process = signal_process
+        self._reap_tree = reap_tree
         self._sleep = sleep
+        self._blocking_sleep = blocking_sleep
         self._clock = clock
+        self._now_iso = now_iso
         self._ready = False
+        self._refused = False
         self._monitor: asyncio.Task[None] | None = None
 
     @property
@@ -227,11 +282,14 @@ class OpencodeServer:
                 await monitor
         self._ready = False
         await anyio.to_thread.run_sync(self._process.stop)
+        await anyio.to_thread.run_sync(self._forget_process)
 
     async def _supervise(self) -> None:
         consecutive_restarts = 0
         while True:
             await self._sleep(_MONITOR_INTERVAL_SECONDS)
+            if self._refused:
+                return
             if self._process.is_alive():
                 consecutive_restarts = 0
                 continue
@@ -252,11 +310,15 @@ class OpencodeServer:
                 logger.exception(f"{_LOG_LABEL} restart attempt crashed")
 
     async def _launch(self) -> bool:
-        """Port check -> spawn -> wait until the API answers. `True` only on a fully
-        ready server; on any failure the child (if one was spawned) is stopped,
-        so a half-started process is never left behind.
+        """Reap our own orphan -> port check -> spawn -> wait until the API answers ->
+        verify its permissions. `True` only on a fully ready, acceptable server; on any
+        failure the child (if one was spawned) is stopped, so a half-started process
+        is never left behind. Once refused (see `_refuse`), never launches again.
         """
         self._ready = False
+        if self._refused:
+            return False
+        await anyio.to_thread.run_sync(self._reap_orphan)
         try:
             await anyio.to_thread.run_sync(self._require_free_port)
         except OpencodeServerPortInUseError as exc:
@@ -264,6 +326,7 @@ class OpencodeServer:
             return False
         if not await anyio.to_thread.run_sync(self._process.start):
             return False
+        await anyio.to_thread.run_sync(self._record_process)
         if not await self._wait_until_ready():
             logger.error(
                 f"{_LOG_LABEL} did not become ready in time, stopping it",
@@ -273,6 +336,13 @@ class OpencodeServer:
                 },
             )
             await anyio.to_thread.run_sync(self._process.stop)
+            await anyio.to_thread.run_sync(self._forget_process)
+            return False
+        problems = await anyio.to_thread.run_sync(
+            self._permission_problems, self._port, self._password
+        )
+        if problems:
+            await self._refuse(problems)
             return False
         self._ready = True
         logger.info(
@@ -280,6 +350,73 @@ class OpencodeServer:
             extra={"port": self._port, "pid": self._process.pid},
         )
         return True
+
+    async def _refuse(self, problems: Sequence[str]) -> None:
+        """The server's effective permissions are looser than configured, or could
+        not be read: stop it, keep it down (the monitor ends, `is_healthy()` stays
+        false) and pause run intake, so nothing ever executes against it.
+        """
+        self._refused = True
+        logger.error(
+            f"{_LOG_LABEL} refused: its effective permissions are not provably no "
+            "looser than [opencode.permission] — stopping it and pausing run intake",
+            extra={"port": self._port, "problems": list(problems)},
+        )
+        await anyio.to_thread.run_sync(self._process.stop)
+        await anyio.to_thread.run_sync(self._forget_process)
+        self._on_refused()
+
+    def _record_process(self) -> None:
+        """Remember the pid + start time + argv of what was just spawned, so a
+        daemon crash can be recovered from by the next boot (`_reap_orphan`).
+        """
+        pid = self._process.pid
+        identity = self._identity_of(pid) if pid is not None else None
+        if pid is None or identity is None:
+            logger.warning(
+                f"{_LOG_LABEL}: could not read its process identity, so a daemon "
+                "crash would leave it unrecoverable by the next boot",
+                extra={"pid": pid},
+            )
+            return
+        self._records.save(
+            ServerRecord(
+                pid=pid, identity=identity, port=self._port, recorded_at=self._now_iso()
+            )
+        )
+
+    def _forget_process(self) -> None:
+        self._records.clear()
+
+    def _reap_orphan(self) -> None:
+        """If the previous daemon died without stopping its server, that exact
+        process is still running and holding the port. When the recorded pid is alive
+        **and** its start time and argv still match the record (a recycled pid never
+        does), terminate it and its descendants and forget it. A stale record is just
+        dropped. Anything else on the port is not ours: it is left alone and refused by
+        `_require_free_port`.
+        """
+        record = self._records.load()
+        if record is None:
+            return
+        if self._identity_of(record.pid) != record.identity:
+            self._records.clear()
+            return
+        logger.warning(
+            f"{_LOG_LABEL}: reaping the server a previous daemon left running",
+            extra={"pid": record.pid, "port": record.port},
+        )
+        survivors = list(self._descendants(record.pid))
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            self._signal_process(record.pid, signal.SIGTERM)
+        deadline = self._clock() + self._shutdown_timeout_seconds
+        while (
+            self._identity_of(record.pid) == record.identity
+            and self._clock() < deadline
+        ):
+            self._blocking_sleep(_REAP_POLL_INTERVAL_SECONDS)
+        self._reap_tree(record.pid, survivors)
+        self._records.clear()
 
     def _require_free_port(self) -> None:
         if not self._port_is_free(self._port):
@@ -309,12 +446,21 @@ class OpencodeServerFactory(Protocol):
     `OpencodeRunServiceFactory` reasoning.
     """
 
-    def __call__(self, settings: Settings, /) -> OpencodeServer | None: ...
+    def __call__(
+        self,
+        settings: Settings,
+        /,
+        *,
+        db: Database,
+        on_refused: Callable[[], None],
+    ) -> OpencodeServer | None: ...
 
 
 def build_opencode_server(
     settings: Settings,
     *,
+    db: Database,
+    on_refused: Callable[[], None],
     which: Callable[[str], str | None] = shutil.which,
     spawner: Spawner = spawn_subprocess,
     password_factory: Callable[[], str] = process_password,
@@ -339,8 +485,7 @@ def build_opencode_server(
     workspace: Path = opencode.workspace_dir
     password = password_factory()
     # The password goes in the child's environment only (never argv, never a
-    # log line) and is deliberately *not* added by `build_opencode_env`, so the
-    # one-shot CLI runner's environment never carries it.
+    # log line) and is deliberately *not* added by `build_opencode_env`.
     env = {**build_opencode_env(settings), ENV_SERVER_PASSWORD: password}
     process = SupervisedProcess(
         argv=(
@@ -357,10 +502,15 @@ def build_opencode_server(
         shutdown_timeout_seconds=opencode.shutdown_timeout_seconds,
         spawner=spawner,
         label=_LOG_LABEL,
+        descendants=descendants_of,
     )
     return OpencodeServer(
         process=process,
         port=opencode.server_port,
         password=password,
         startup_timeout_seconds=opencode.server_startup_timeout_seconds,
+        shutdown_timeout_seconds=opencode.shutdown_timeout_seconds,
+        records=OpencodeServerRecordRepository(db),
+        permission_problems=functools.partial(check_server_permissions, settings),
+        on_refused=on_refused,
     )

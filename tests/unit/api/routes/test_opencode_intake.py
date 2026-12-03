@@ -78,7 +78,7 @@ def opencode_app(
     return create_app(
         settings,
         opencode_factory=_factory,
-        opencode_server_factory=lambda _settings: None,
+        opencode_server_factory=lambda _settings, **_kw: None,
     )
 
 

@@ -76,6 +76,24 @@ kill "$daemon_pid" 2>/dev/null || true
 wait "$daemon_pid" 2>/dev/null || true
 trap - EXIT
 
+# Issue #107: "no unmanaged opencode process" is the outcome, so prove it. After a
+# clean daemon stop there must be no `opencode serve` left (neither ours nor OpenCode's
+# own auto-started `--service`) and nothing listening on our server port or on the
+# managed service's fixed port.
+server_port="${ANSINA_OPENCODE__SERVER_PORT:-4096}"
+leftover="$(ps -eo pid=,args= | grep -E "opencode serve (--service|.*--port $server_port)" | grep -v grep || true)"
+if [ -n "$leftover" ]; then
+    echo "FAIL: opencode serve process(es) left behind after the daemon stopped:" >&2
+    echo "$leftover" >&2
+    exit_code=1
+fi
+for port in "$server_port" 49374; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        echo "FAIL: something is still listening on 127.0.0.1:$port after the daemon stopped" >&2
+        exit_code=1
+    fi
+done
+
 echo "--- run.log tail ---" >&2
 tail -n 60 "$SCRATCH/run.log" >&2
 

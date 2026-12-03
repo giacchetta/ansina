@@ -253,7 +253,7 @@ class OpencodeTelemetryWriter:
         self, run_id: str, session_id: str | None, *, duration_seconds: float
     ) -> None:
         """`event: "cancelled"` — the one outcome `RunOutcome` cannot itself
-        represent: `ansina.opencode.runner.OpencodeCliRunner.run()` lets
+        represent: `ansina.opencode.http_runner.OpencodeHttpRunner.run()` lets
         `asyncio.CancelledError` propagate rather than resolving it into a
         `RunOutcome` (see that module's own docstring), so a future caller
         that catches the cancellation reports it here explicitly. Terminal.
