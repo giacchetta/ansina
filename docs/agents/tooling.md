@@ -3,7 +3,7 @@
 Current state only. Everything here is dev workflow; none of it ships in the daemon.
 
 ## Makefile (bootstraps `uv` if missing)
-- Daemon: `sync lint format typecheck test check clean`. `check` mirrors the CI `check` job exactly.
+- Daemon: `sync lint format typecheck test check clean`. `check` mirrors the CI `server` job exactly (e2e is run locally before pushing).
 - TUI: `tui-sync tui-lint tui-format tui-typecheck tui-test tui-check`. `check-all` runs both.
 - Excluded from `check`/`check-all` (need real hardware, a real binary, or real network writes):
   - `heart-bench` (`ARGS=` forwarded; Mac-only MLX), `heart-bench-sync`, `heart-bench-publish` (uploads to the bucket; not Mac-only).
@@ -25,9 +25,11 @@ Current state only. Everything here is dev workflow; none of it ships in the dae
 - `opencode-install.sh` calls `https://opencode.ai/v2/install` (the bare `/install` serves v1).
 - Auto-suffixing of reports (`-2`, `-3`) means a report is never silently overwritten.
 
-## CI (`.github/workflows/ci.yml`)
-- `check` (ruff, ruff format, `mypy --strict`, `pytest tests/unit`) then `e2e` (`needs: check`), on `ubuntu-24.04` x `macos-26` (arm64 leg required), Python 3.14 via `uv sync --locked --all-groups`.
-- `tui` job: same checks for `tui/` against `tui/uv.lock`, no `needs:`.
+## CI (`.github/workflows/`)
+- Tiered by PR stage, one workflow per concern (Python 3.14, `uv sync --locked --all-groups`):
+  - **Draft PR**: `server.yml` (ruff, ruff format, `mypy --strict`, `pytest tests/unit`) and `tui.yml` (same for `tui/` against `tui/uv.lock`), `ubuntu-24.04` only. E2E is run locally by the developer before pushing.
+  - **Ready PR** (`ready_for_review` and every later push) and **push to `main`**: `e2e-ubuntu.yml` and `e2e-macos.yml` (`macos-26`, arm64 required), both thin callers of reusable `_e2e.yml` (`pytest tests/e2e --no-cov`). One workflow per OS so each has its own README badge (badges are per workflow, pinned to `branch=main&event=push`).
+  - Draft/ready gating is `github.event.pull_request.draft` (null on push/`workflow_dispatch`, so those run E2E). A PR opened directly as ready skips server/tui.
 - `.pre-commit-config.yaml` runs the same checks through `uv run`; never pin a tool separately there. `tui-*` hooks use `--project tui` (file-driven ruff) or `--directory tui` (mypy/pytest with `pass_filenames: false`).
 - `post-on-merge.yml`: thin caller into a reusable workflow in `giacchetta/giacchetta.github.io` (blog generation); this repo only owns the trigger and `merged == true` gate.
 - `.githooks/post-merge` runs `sync.sh`, which re-pulls the gitignored `.agents/` from `giacchetta/lead-agentic-ai-coding`.

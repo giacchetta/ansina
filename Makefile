@@ -236,11 +236,11 @@ remote-preflight: ## [Mac Mini] Run the real Vector + OpenCode preflight checks 
 	scripts/remote-preflight.sh
 
 .PHONY: check
-check: lint format-check typecheck test ## Run everything the daemon's CI `check` job runs
+check: lint format-check typecheck test ## Run everything the daemon's CI `server` job runs
 
 # `tui/` is a standalone project (issue #31): own pyproject.toml, own uv.lock, own
-# .venv, own CI job. `make check` stays daemon-only above so it keeps mirroring the
-# `check` CI job exactly — these targets are the `tui` CI job's local mirror instead.
+# .venv, own CI workflow. `make check` stays daemon-only above so it keeps mirroring the
+# `server` CI job exactly — these targets are the `tui` CI workflow's local mirror instead.
 # `--directory tui` (not `--project tui`) throughout: it actually changes the
 # subprocess's cwd, which matters for pytest's `--cov=src/ansina_tui` in
 # `tui/pyproject.toml` — that path is resolved relative to cwd, not to the
@@ -270,7 +270,7 @@ tui-test: ## Run tui/'s test suite (100% coverage enforced)
 	$(UV) run --directory tui pytest
 
 .PHONY: tui-check
-tui-check: tui-lint tui-format-check tui-typecheck tui-test ## Run everything the tui CI job runs
+tui-check: tui-lint tui-format-check tui-typecheck tui-test ## Run everything the tui CI workflow runs
 
 .PHONY: check-all
 check-all: check tui-check ## Run both the daemon's and tui/'s full check suites

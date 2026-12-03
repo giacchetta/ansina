@@ -30,7 +30,7 @@ Current state only. Subsystem depth lives in `docs/agents/`; read the routed doc
 - `src/ansina/` (src-layout, `py.typed`): `__main__.py` entry (`--dev` flag), then the packages below.
 - `tui/`: standalone `ansina-tui` client (own `pyproject.toml`/lock/CI). **Never imports `ansina`.**
 - `tests/unit/` mirrors `src/ansina/` 1:1 at 100% coverage; `tests/e2e/` boots `python -m ansina` (`--no-cov`).
-- `Makefile` (dev workflow; hardware/network targets are excluded from `check`), `scripts/` (remote/bench/smoke drivers), `deploy/vector.toml` (Vector sidecar config), `deploy/launchd/` (LaunchDaemon plist template, rendered by `scripts/install-service.sh`), `.github/workflows/ci.yml`, `ansina.example.toml` (config shape; copy to gitignored `ansina.toml`).
+- `Makefile` (dev workflow; hardware/network targets are excluded from `check`), `scripts/` (remote/bench/smoke drivers), `deploy/vector.toml` (Vector sidecar config), `deploy/launchd/` (LaunchDaemon plist template, rendered by `scripts/install-service.sh`), `.github/workflows/` (`server.yml`, `tui.yml`, `e2e-ubuntu.yml`/`e2e-macos.yml` via reusable `_e2e.yml`), `ansina.example.toml` (config shape; copy to gitignored `ansina.toml`).
 - `docs/`: `architecture/blueprint.md` (rationale/roadmap), `agents/` (this routing target), `heart/`, `ml/` (corpus contract + schemas), `deploy/` (Mac Mini install doc + production `ansina.toml` template), `dev-mode.md`, `opencode.md`, `service.md` (user-facing). `README.md` is a lean front door.
 - `.agents/` and `.githooks/`: hub-synced rules (gitignored; re-synced by `post-merge`). Never edit `.agents/` locally.
 

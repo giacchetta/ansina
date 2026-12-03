@@ -1,0 +1,35 @@
+name: TUI
+
+# Draft-PR gate for the standalone `tui/` project (issue #31): its own lock
+# file and dependency graph; it never imports `ansina`.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, converted_to_draft]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tui:
+    if: github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: tui/uv.lock
+          python-version: "3.14"
+      - run: uv sync --locked --all-groups
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest
