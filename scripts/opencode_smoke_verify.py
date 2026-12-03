@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from pathlib import Path
 
 import httpx
 
@@ -46,6 +47,24 @@ _PROMPT = (
     f"Use your read tool to read the file {_FILE_NAME} in the working directory, "
     "then reply with only its content."
 )
+
+
+def _print_run_events(log_path: Path, run_id: str) -> None:
+    """The run's own telemetry lines, so a failed run explains itself: each event's
+    `raw_type`, plus the payload of the ones that look like errors (already redacted
+    and truncated by the adapter).
+    """
+    if not log_path.exists():
+        print(f"(no telemetry file at {log_path})", file=sys.stderr)
+        return
+    for raw in log_path.read_text(encoding="utf-8").splitlines():
+        line = json.loads(raw)
+        if line.get("run_id") != run_id:
+            continue
+        label = line.get("raw_type") or line["event"]
+        print(f"  event {line['seq']}: {label}", file=sys.stderr)
+        if "fail" in label or "error" in label or line["event"] == "failed":
+            print(f"    {line.get('payload') or line.get('error')}", file=sys.stderr)
 
 
 def main() -> int:
@@ -108,6 +127,14 @@ def main() -> int:
     print(f"Run {run_id!r} reached status={run_status!r}", file=sys.stderr)
 
     run = httpx.get(f"{base_url}/opencode/runs/{run_id}", timeout=5.0).json()
+    if run_status != "succeeded":
+        print(
+            f"FAIL: the run ended {run_status!r}, not 'succeeded'. "
+            f"error_detail={run['error_detail']!r}, exit_code={run['exit_code']!r}",
+            file=sys.stderr,
+        )
+        _print_run_events(settings.telemetry.spool_dir / "opencode.jsonl", run_id)
+        return 1
     print(
         f"Counts: tool_call_count={run['tool_call_count']}, "
         f"permission_denied_count={run['permission_denied_count']}, "
