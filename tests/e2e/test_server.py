@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -1983,3 +1984,88 @@ def _pid_is_running(pid: int) -> bool:
         ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
     ).stdout.strip()
     return bool(state) and not state.startswith("Z")
+
+
+def _spawn_records(tmp_path: Path) -> list[dict[str, Any]]:
+    """One record per `opencode serve` the fake logged, oldest first."""
+    return [
+        json.loads(line) for line in (tmp_path / "serve.log").read_text().splitlines()
+    ]
+
+
+def _make_skill(source: Path, name: str, body: str) -> None:
+    (source / name).mkdir(parents=True, exist_ok=True)
+    (source / name / "SKILL.md").write_text(body, encoding="utf-8")
+
+
+def test_skills_dir_is_synced_into_the_workspace_before_the_server_spawns(
+    tmp_path: Path,
+) -> None:
+    """Issue #91 through a real daemon boot: the operator's skills are in
+    `<workspace>/.opencode/skills` *when the server is spawned* (the fake records
+    the directory at that instant), verbatim; a skill removed at the source is gone
+    on the next start; and a skill with a symlink escaping the source is refused
+    while the others still sync.
+    """
+    server_port = _free_port()
+    source = tmp_path / "skills-src"
+    _make_skill(source, "keep", "keep v1")
+    _make_skill(source, "drop", "drop v1")
+    env = {
+        **_opencode_server_env(tmp_path, server_port),
+        "ANSINA_OPENCODE__SKILLS_DIR": str(source),
+    }
+
+    with _launch_server(tmp_path, env=env) as first:
+        assert _wait_for_ready(first.base_url)["opencode_server"] is True
+        assert _spawn_records(tmp_path)[0]["skills"] == {
+            "keep/SKILL.md": "keep v1",
+            "drop/SKILL.md": "drop v1",
+        }
+
+    shutil.rmtree(source / "drop")
+    _make_skill(source, "keep", "keep v2")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    _make_skill(source, "bad", "bad")
+    (source / "bad" / "leak.txt").symlink_to(outside)
+
+    with _launch_server(tmp_path, env=env) as second:
+        assert _wait_for_ready(second.base_url)["opencode_server"] is True
+        records = _spawn_records(tmp_path)
+        assert len(records) == 2
+        assert records[1]["skills"] == {"keep/SKILL.md": "keep v2"}
+
+
+def test_skills_dir_overlapping_the_workspace_fails_loudly_at_boot(
+    tmp_path: Path,
+) -> None:
+    """Issue #91: a `skills_dir` that is, or contains, the workspace is refused as a
+    config error before anything binds a port or spawns an `opencode` process.
+    """
+    server_port = _free_port()
+    (tmp_path / "ansina.toml").write_text(
+        f'[server]\nhost = "127.0.0.1"\nport = {_free_port()}\n'
+        f'[database]\npath = "{(tmp_path / "ansina.db").as_posix()}"\n',
+        encoding="utf-8",
+    )
+
+    process = subprocess.run(
+        [sys.executable, "-m", "ansina"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            **_opencode_server_env(tmp_path, server_port),
+            "ANSINA_OPENCODE__SKILLS_DIR": str(tmp_path),
+        },
+        timeout=_STARTUP_TIMEOUT_S,
+    )
+
+    combined = process.stdout + process.stderr
+    assert process.returncode != 0
+    assert "opencode.skills_dir" in combined
+    assert "overlaps opencode.workspace_dir" in combined
+    assert "Traceback" not in combined
+    assert not (tmp_path / "serve.log").exists()

@@ -910,6 +910,36 @@ def _repo_root_named(start: Path, name: str) -> Path | None:
     return None
 
 
+def _ansina_checkout_conflicts(field: str, directory: Path) -> list[str]:
+    """Problems (empty when none) with `directory` overlapping an ansina checkout,
+    in either direction, for the `[opencode]` directory settings that are handed to
+    the OpenCode child (`workspace_dir`, `skills_dir`) and must never expose
+    Ansina's own source to it.
+
+    Two independent, bounded probes, never an unbounded subtree scan: (1) does
+    `directory` itself sit at or inside a directory that is an ansina checkout
+    (walking *up* from it)? (2) does this running code's own checkout (walking up
+    from this very file — deliberately not `Path.cwd()`, which a test's own
+    `monkeypatch.chdir` would otherwise make this check silently miss, and which a
+    real deployment's own working directory need not be the checkout at all) sit
+    inside `directory`?
+    """
+    problems: list[str] = []
+    if _repo_root_named(directory, _ANSINA_PROJECT_NAME) is not None:
+        problems.append(
+            f"{field}: {directory} is, or is inside, an ansina checkout — point "
+            "it at a directory with no ansina source in it or above it"
+        )
+    this_repo_root = _repo_root_named(Path(__file__).resolve(), _ANSINA_PROJECT_NAME)
+    if this_repo_root is not None and this_repo_root.is_relative_to(directory):
+        problems.append(
+            f"{field}: {directory} contains this running ansina checkout "
+            f"({this_repo_root}) — point it at a directory with no ansina source "
+            "in it or above it"
+        )
+    return problems
+
+
 class OpencodePermissionSettings(BaseModel):
     """`[opencode.permission]` — the deny-by-default permission block
     `ansina.opencode.config` renders into OpencodeConfig's own `opencode.json`,
@@ -1052,6 +1082,14 @@ class OpencodeSettings(BaseModel):
     # deny-by-default block for every key our own generated config doesn't
     # explicitly name.
     isolate_home: bool = True
+    # An operator-maintained folder of OpenCode skills, **outside** the workspace
+    # and the ansina checkout (each skill a subfolder holding its `SKILL.md`).
+    # `ansina.opencode.skills.sync_skills` mirrors it verbatim and one-way into
+    # `<workspace_dir>/.opencode/skills/` once per Ansina start, before the
+    # supervised server spawns — the isolated `HOME` above hides the operator's own
+    # `~/.config/opencode`, so this is how a skill reaches a run. Unset or `""`
+    # means none (nothing is synced and nothing in the workspace is touched).
+    skills_dir: Path | None = None
     # The env var name (inside the *child's* environment) that names the
     # provider API key — e.g. "ANTHROPIC_API_KEY". Empty means "no key passed."
     provider_api_key_env: str = ""
@@ -1188,6 +1226,20 @@ class OpencodeSettings(BaseModel):
         """
         return value.expanduser().resolve()
 
+    @field_validator("skills_dir", mode="before")
+    @classmethod
+    def _resolve_skills_dir(cls, value: object) -> Path | None:
+        """`None`/`""` mean "none" (`Path("")` would otherwise silently become the
+        CWD); anything else gets the `workspace_dir` `~`-expand-and-resolve
+        treatment (`resolve()` follows symlinks, so the overlap checks below judge
+        the real location).
+        """
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str | Path):
+            raise ValueError("opencode.skills_dir must be a path")
+        return Path(value).expanduser().resolve()
+
     @field_validator("inherit_env_names")
     @classmethod
     def _validate_inherit_env_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
@@ -1209,43 +1261,42 @@ class OpencodeSettings(BaseModel):
         `enabled`: an unused default must never fail to load just because it
         happens to sit near an unrelated checkout on this machine.
 
-        Two independent, bounded probes, never an unbounded subtree scan: (1)
-        does `workspace_dir` itself sit at or inside a directory that is an
-        ansina checkout (walking *up* from it)? (2) does this running code's
-        own checkout (walking up from this very file — deliberately not
-        `Path.cwd()`, which a test's own `monkeypatch.chdir` would otherwise
-        make this check silently miss, and which a real deployment's own
-        working directory need not be the checkout at all) sit inside
-        `workspace_dir`? Either direction is refused as a `ConfigError`
-        (model-level, no single field `loc` — the
-        `_validate_enabled_requires_schedule` pattern).
+        Either direction of overlap is refused as a `ConfigError` (model-level, no
+        single field `loc` — the `_validate_enabled_requires_schedule` pattern);
+        the probes are `_ansina_checkout_conflicts`.
         """
         if not self.enabled:
             return self
-        workspace = self.workspace_dir
-        if _repo_root_named(workspace, _ANSINA_PROJECT_NAME) is not None:
-            raise ConfigError(
-                _render_report(
-                    [
-                        f"opencode.workspace_dir: {workspace} is, or is inside, "
-                        "an ansina checkout — point it at a directory with no "
-                        "ansina source in it or above it"
-                    ]
-                )
-            )
-        this_repo_root = _repo_root_named(
-            Path(__file__).resolve(), _ANSINA_PROJECT_NAME
+        problems = _ansina_checkout_conflicts(
+            "opencode.workspace_dir", self.workspace_dir
         )
-        if this_repo_root is not None and this_repo_root.is_relative_to(workspace):
-            raise ConfigError(
-                _render_report(
-                    [
-                        f"opencode.workspace_dir: {workspace} contains this "
-                        f"running ansina checkout ({this_repo_root}) — point it "
-                        "at a directory with no ansina source in it or above it"
-                    ]
-                )
+        if problems:
+            raise ConfigError(_render_report(problems))
+        return self
+
+    @model_validator(mode="after")
+    def _validate_skills_dir(self) -> OpencodeSettings:
+        """`skills_dir` is copied into the workspace and so is read by the OpenCode
+        child: it must be a real directory, and must not overlap the workspace (the
+        sync would copy a folder into itself, or delete the source) nor an ansina
+        checkout (it would hand Ansina's own source to the child). Gated on
+        `enabled` and on being set, like the workspace check above.
+        """
+        skills = self.skills_dir
+        if not self.enabled or skills is None:
+            return self
+        problems: list[str] = []
+        if not skills.is_dir():
+            problems.append(f"opencode.skills_dir: {skills} is not a directory")
+        workspace = self.workspace_dir
+        if skills.is_relative_to(workspace) or workspace.is_relative_to(skills):
+            problems.append(
+                f"opencode.skills_dir: {skills} overlaps opencode.workspace_dir "
+                f"({workspace}) — keep the skills source outside the workspace"
             )
+        problems.extend(_ansina_checkout_conflicts("opencode.skills_dir", skills))
+        if problems:
+            raise ConfigError(_render_report(problems))
         return self
 
 

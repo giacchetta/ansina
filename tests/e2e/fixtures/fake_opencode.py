@@ -20,7 +20,10 @@ go through OpenCode's own auto-started background service):
 - `serve --hostname <h> --port <p>` -> a tiny HTTP server on that address, with the
   real server's basic-auth + `GET /api/info` behavior, until SIGTERM/SIGINT, then
   exits 0 (issue #88's supervised server). It appends one JSON line (`pid`,
-  `has_password`, the `OPENCODE_CONFIG_CONTENT` it was spawned with) to
+  `has_password`, the `OPENCODE_CONFIG_CONTENT` it was spawned with, and
+  `skills`: every file under `<cwd>/.opencode/skills` at the moment of spawn, as
+  relative path -> text, so a test can prove what the workspace held *before* the
+  server started) to
   `$FAKE_OPENCODE_SERVE_LOG` when set, so a test can prove which config the
   long-lived server really got and kill it by pid. It speaks the routes
   `OpencodeHttpRunner` uses (issue #89), with the framing recorded from a real
@@ -50,6 +53,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 _VERSION = "opencode v2.0.0-fake"
@@ -211,6 +215,16 @@ class _NoDnsServer(ThreadingHTTPServer):
         self.server_port = int(port)
 
 
+def _skills_in_cwd() -> dict[str, str]:
+    """`.opencode/skills` under the working directory (the workspace), flattened."""
+    root = Path(".opencode/skills")
+    return {
+        str(path.relative_to(root)): path.read_text(encoding="utf-8")
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
 def _serve(hostname: str, port: int) -> int:
     log_path = os.environ.get("FAKE_OPENCODE_SERVE_LOG")
     if log_path:
@@ -220,6 +234,7 @@ def _serve(hostname: str, port: int) -> int:
                 "pid": os.getpid(),
                 "config": config,
                 "has_password": bool(os.environ.get("OPENCODE_SERVER_PASSWORD")),
+                "skills": _skills_in_cwd(),
             }
             log.write(json.dumps(record) + "\n")
     httpd = _NoDnsServer((hostname, port), _ServeHandler)

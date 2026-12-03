@@ -86,6 +86,7 @@ from ansina.opencode.server_record import (
     OpencodeServerRecordRepository,
     ServerRecord,
 )
+from ansina.opencode.skills import sync_skills
 from ansina.process.handles import Spawner, spawn_subprocess
 from ansina.process.tree import kill_tree
 from ansina.storage.database import Database
@@ -215,6 +216,7 @@ class OpencodeServer:
         records: OpencodeServerRecordRepository,
         permission_problems: PermissionProbe,
         on_refused: Callable[[], None],
+        prepare_workspace: Callable[[], object],
         port_is_free: PortProbe = port_is_free,
         api_is_ready: ReadyProbe = api_is_ready,
         identity_of: IdentityLookup = process_identity,
@@ -234,6 +236,7 @@ class OpencodeServer:
         self._records = records
         self._permission_problems = permission_problems
         self._on_refused = on_refused
+        self._prepare_workspace = prepare_workspace
         self._port_is_free = port_is_free
         self._api_is_ready = api_is_ready
         self._identity_of = identity_of
@@ -263,9 +266,17 @@ class OpencodeServer:
         then the monitor takes over — a failed first attempt is retried by it, so
         this never raises and never leaves the daemon without a supervisor.
         Idempotent.
+
+        `prepare_workspace` (the `skills_dir` sync) runs once here, before the first
+        spawn and not on a monitor restart, so a skill changes only on an Ansina
+        restart. A failure is logged and never stops the server from starting.
         """
         if self._monitor is not None:
             return
+        try:
+            await anyio.to_thread.run_sync(self._prepare_workspace)
+        except Exception:
+            logger.exception(f"{_LOG_LABEL}: workspace preparation failed")
         await self._launch()
         self._monitor = asyncio.create_task(
             self._supervise(), name="opencode-server-monitor"
@@ -513,4 +524,5 @@ def build_opencode_server(
         records=OpencodeServerRecordRepository(db),
         permission_problems=functools.partial(check_server_permissions, settings),
         on_refused=on_refused,
+        prepare_workspace=functools.partial(sync_skills, settings),
     )

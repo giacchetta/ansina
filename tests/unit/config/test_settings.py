@@ -1738,6 +1738,152 @@ def test_opencode_workspace_check_is_skipped_when_disabled(
     assert settings.opencode.workspace_dir == fake_checkout / "workspace"
 
 
+def _enable_opencode(
+    tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, **env: str
+) -> None:
+    monkeypatch.setenv("ANSINA_TELEMETRY__ENABLED", "true")
+    monkeypatch.setenv("ANSINA_OPENCODE__ENABLED", "true")
+    monkeypatch.setenv("ANSINA_OPENCODE__WORKSPACE_DIR", str(tmp_cwd / "workspace"))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+def test_opencode_skills_dir_unset_or_empty_means_none(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    _enable_opencode(tmp_cwd, monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("ANSINA_OPENCODE__SKILLS_DIR", raw)
+
+    assert load_settings().opencode.skills_dir is None
+
+
+def test_opencode_skills_dir_expands_user_home_and_resolves(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_cwd / "home"
+    (home / "ansina-skills").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__SKILLS_DIR="~/ansina-skills"
+    )
+
+    assert load_settings().opencode.skills_dir == (home / "ansina-skills").resolve()
+
+
+def test_opencode_skills_dir_accepts_a_path_object(tmp_cwd: Path) -> None:
+    (tmp_cwd / "skills").mkdir()
+
+    settings = OpencodeSettings(skills_dir=tmp_cwd / "skills")
+
+    assert settings.skills_dir == (tmp_cwd / "skills").resolve()
+
+
+def test_opencode_skills_dir_rejects_a_non_path_value() -> None:
+    with pytest.raises(ValueError, match="must be a path"):
+        OpencodeSettings(skills_dir=5)  # type: ignore[arg-type]
+
+
+def test_opencode_skills_dir_that_is_not_a_directory_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__SKILLS_DIR=str(tmp_cwd / "missing")
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "is not a directory" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "relative", ["workspace", "workspace/skills", "."], ids=["is", "inside", "contains"]
+)
+def test_opencode_skills_dir_overlapping_the_workspace_is_rejected(
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: str,
+) -> None:
+    (tmp_cwd / "workspace" / "skills").mkdir(parents=True)
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__SKILLS_DIR=str(tmp_cwd / relative),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "overlaps opencode.workspace_dir" in str(exc_info.value)
+
+
+def test_opencode_skills_dir_inside_an_ansina_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_cwd / "fake-ansina"
+    (fake_checkout / "skills").mkdir(parents=True)
+    (fake_checkout / "pyproject.toml").write_text(
+        '[project]\nname = "ansina"\n', encoding="utf-8"
+    )
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__SKILLS_DIR=str(fake_checkout / "skills"),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "is, or is inside, an ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_skills_dir_containing_this_running_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ansina.config.settings as settings_module
+
+    checkout_root = settings_module._repo_root_named(
+        Path(settings_module.__file__).resolve(), "ansina"
+    )
+    assert checkout_root is not None, "this test must run from a real ansina checkout"
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__SKILLS_DIR=str(checkout_root.parent),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "contains this running ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_skills_dir_checks_are_skipped_when_disabled(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__SKILLS_DIR", str(tmp_cwd / "missing"))
+
+    assert load_settings().opencode.skills_dir == tmp_cwd / "missing"
+
+
+def test_opencode_valid_skills_dir_outside_workspace_and_checkout_loads(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "skills").mkdir()
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__SKILLS_DIR=str(tmp_cwd / "skills")
+    )
+
+    assert load_settings().opencode.skills_dir == tmp_cwd / "skills"
+
+
 def test_opencode_enabled_without_telemetry_rejected(
     clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

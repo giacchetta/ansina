@@ -81,6 +81,16 @@ allow for an executor with real `bash`/`edit` reach.
 - **An isolated `HOME`** (`[opencode] isolate_home = true`, the default) — redirects
   the child's `HOME` into a subdirectory of `workspace_dir`. This is a security
   finding, not tidiness: see "The config-merge finding" below.
+- **Operator skills** (`[opencode] skills_dir`, default none) — because the isolated
+  `HOME` hides `~/.config/opencode`, skills live in a folder of yours **outside** the
+  workspace and the checkout (each skill a subfolder with a `SKILL.md`). On every
+  Ansina start, before the supervised server spawns, that folder is mirrored
+  verbatim and one-way into `<workspace_dir>/.opencode/skills/`: add a skill and
+  restart to get it, remove it at the source and restart to lose it. A symlink that
+  escapes the folder (or points at a directory) gets that whole skill refused and
+  logged, never followed; other skills still sync. Unset leaves the workspace
+  untouched. Ansina has no skill-specific logic; what a skill's commands need comes
+  from the child's environment.
 - **A deny-by-default permission block** (`[opencode.permission]`) — `"*": "deny"` is
   always the floor; `edit`/`bash` are Ansina's own typed modes (`workspace`/
   `allowlist`), translated into OpenCode's native glob-map shape by

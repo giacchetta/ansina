@@ -105,6 +105,8 @@ class _Harness:
         self.accept_calls = 0
         self.permission_calls: list[tuple[int, str]] = []
         self.refused_calls = 0
+        self.prepare_calls = 0
+        self.prepare_error: Exception | None = None
         # pid -> identity of every process that "exists" for the fake `ps`.
         self.live: dict[int, ProcessIdentity] = {}
         self.descendants: dict[int, list[int]] = {}
@@ -130,6 +132,7 @@ class _Harness:
             records=self.records,
             permission_problems=self._permission_problems,
             on_refused=self._refused,
+            prepare_workspace=self._prepare,
             port_is_free=lambda _port: self.port_free,
             api_is_ready=self._accepts,
             identity_of=self.live.get,
@@ -141,6 +144,12 @@ class _Harness:
             clock=lambda: self.now,
             now_iso=lambda: "2026-12-03T00:00:00.000Z",
         )
+
+    def _prepare(self) -> None:
+        self.prepare_calls += 1
+        assert not self.spawner.handles, "the workspace is prepared before any spawn"
+        if self.prepare_error is not None:
+            raise self.prepare_error
 
     def _spawn(
         self, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None
@@ -225,6 +234,32 @@ async def test_start_is_idempotent(harness: _Harness) -> None:
     try:
         await harness.server.start()
         assert len(harness.spawner.handles) == 1
+    finally:
+        await harness.server.stop()
+
+
+async def test_start_prepares_the_workspace_once_before_the_first_spawn(
+    harness: _Harness,
+) -> None:
+    await harness.server.start()
+    try:
+        await harness.server.start()
+        assert harness.prepare_calls == 1
+        assert len(harness.spawner.handles) == 1
+    finally:
+        await harness.server.stop()
+
+
+async def test_a_workspace_preparation_failure_is_logged_and_the_server_still_starts(
+    harness: _Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness.prepare_error = OSError("disk full")
+
+    with caplog.at_level(logging.ERROR):
+        await harness.server.start()
+    try:
+        assert harness.server.is_healthy() is True
+        assert any("workspace preparation failed" in r.message for r in caplog.records)
     finally:
         await harness.server.stop()
 
@@ -980,3 +1015,29 @@ def test_api_is_ready_false_when_the_peer_hangs_up_mid_request() -> None:
 def test_process_password_is_one_stable_secret_per_process() -> None:
     assert process_password() == process_password()
     assert len(process_password()) >= 32
+
+
+async def test_build_syncs_skills_into_the_workspace_before_spawning(
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    db: Database,
+) -> None:
+    skills = tmp_cwd / "skills-src"
+    (skills / "demo").mkdir(parents=True)
+    (skills / "demo" / "SKILL.md").write_text("demo", encoding="utf-8")
+    settings = _settings(tmp_cwd, monkeypatch, ANSINA_OPENCODE__SKILLS_DIR=str(skills))
+    spawner = _FakeSpawner()
+    server = _build(
+        db, settings, which=lambda _name: "/opt/bin/opencode", spawner=spawner
+    )
+    assert server is not None
+    server._port_is_free = lambda _port: True
+    server._api_is_ready = lambda _port, _pw: True
+    synced = settings.opencode.workspace_dir / ".opencode" / "skills" / "demo"
+
+    await server.start()
+    try:
+        assert (synced / "SKILL.md").read_text(encoding="utf-8") == "demo"
+    finally:
+        await server.stop()
