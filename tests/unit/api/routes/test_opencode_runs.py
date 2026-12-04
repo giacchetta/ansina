@@ -113,7 +113,11 @@ def opencode_app(
             settings=settings.opencode,
         )
 
-    return create_app(settings, opencode_factory=_factory)
+    return create_app(
+        settings,
+        opencode_factory=_factory,
+        opencode_server_factory=lambda _settings, **_kw: None,
+    )
 
 
 @pytest.fixture
@@ -292,7 +296,11 @@ def test_submit_run_refuses_an_oversized_prompt(
             settings=settings.opencode,
         )
 
-    app = create_app(settings, opencode_factory=_factory)
+    app = create_app(
+        settings,
+        opencode_factory=_factory,
+        opencode_server_factory=lambda _settings, **_kw: None,
+    )
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.post(
             "/opencode/runs", headers=_admin_headers(), json={"prompt": "way too long"}
@@ -496,7 +504,11 @@ def test_cancel_an_inflight_run_succeeds(
     monkeypatch.setenv("ANSINA_TELEMETRY__ENABLED", "true")
     monkeypatch.setenv("ANSINA_TELEMETRY__SPOOL_DIR", str(tmp_cwd / "spool"))
     settings = load_settings()
-    app = create_app(settings, opencode_factory=_factory)
+    app = create_app(
+        settings,
+        opencode_factory=_factory,
+        opencode_server_factory=lambda _settings, **_kw: None,
+    )
 
     with TestClient(app, raise_server_exceptions=False) as client:
         submitted = client.post(

@@ -78,7 +78,10 @@ from ansina.opencode import (
     OpencodeRunRepository,
     OpencodeRunService,
     OpencodeRunServiceFactory,
+    OpencodeServer,
+    OpencodeServerFactory,
     build_opencode_run_service,
+    build_opencode_server,
 )
 from ansina.storage import Database, run_migrations
 from ansina.telemetry.sampler import (
@@ -101,6 +104,7 @@ def create_app(
     ] = build_oidc_login_service,
     telemetry_factory: TelemetrySamplerFactory = build_telemetry_sampler,
     opencode_factory: OpencodeRunServiceFactory = build_opencode_run_service,
+    opencode_server_factory: OpencodeServerFactory = build_opencode_server,
 ) -> FastAPI:
     """Build the FastAPI application. Loads `Settings` via `load_settings()` when none
     is given — tests and `python -m ansina` both pass an already-loaded one instead, so
@@ -148,6 +152,11 @@ def create_app(
     through: when `opencode` is not `None`, `build_tick_loop` registers an
     observe-only `OpencodeStateSource` (issue #78) alongside its existing
     `DaemonStateSource`/`RecentJournalSource`.
+    `opencode_server_factory` (default `ansina.opencode.server.build_opencode_server`,
+    issue #88) builds the supervised `opencode serve`; it is only called when
+    `opencode` above is not `None` (so a failed preflight starts no server either),
+    and `app.state.opencode_server` is `None` otherwise. Unlike every factory above
+    it spawns nothing at build time — the lifespan starts it.
     """
     resolved_settings = settings if settings is not None else load_settings()
     readiness = Readiness()
@@ -205,6 +214,15 @@ def create_app(
     opencode: OpencodeRunService | None = None
     if resolved_settings.opencode.enabled:
         opencode = opencode_factory(resolved_settings, db=db)
+
+    # Issue #88: the supervised `opencode serve`. Only built when the run service
+    # itself is — a failed preflight (no binary, a looser-than-configured effective
+    # config) means no server either. Spawns nothing here; the lifespan starts it.
+    opencode_server: OpencodeServer | None = None
+    if opencode is not None:
+        opencode_server = opencode_server_factory(
+            resolved_settings, db=db, on_refused=opencode.pause_intake
+        )
 
     tick_loop: TickController | None = None
     if heart is not None and resolved_settings.heart.tick.enabled:
@@ -292,6 +310,13 @@ def create_app(
                 OpencodeRunRepository(db).sweep_stale_on_boot, utc_now()
             )
             readiness.register("opencode", opencode.is_healthy)
+        # Issue #88: after the stale-run sweep, so a daemon that is up but whose
+        # server could not start (occupied port, crash loop) is visibly not-ready on
+        # `opencode_server` rather than silently degraded. `start()` never raises; a
+        # failed first launch is retried by its own monitor.
+        if opencode_server is not None:
+            await opencode_server.start()
+            readiness.register("opencode_server", opencode_server.is_healthy)
         readiness.register("startup", lambda: True)
         try:
             yield
@@ -309,13 +334,18 @@ def create_app(
             if brain is not None:
                 await brain.aclose()
             # Issue #77: cancels every in-flight run and waits (bounded by
-            # `[opencode] shutdown_timeout_seconds`) for each one's own
-            # terminate->kill to finish — "no orphan opencode process survives a
-            # clean daemon exit." Stopped last among the four, right before
-            # `db.close()`, since `OpencodeRunService.stop()` itself still needs a
-            # live `db` to record each cancelled run's final status.
+            # `[opencode] shutdown_timeout_seconds`) for each one to wind down.
+            # Issue #107: this now comes BEFORE the server stops — a cancelled
+            # HTTP run interrupts its session on the server, which must still be
+            # up to receive it. It still needs a live `db` to record each
+            # cancelled run's final status, so it stays ahead of `db.close()`.
             if opencode is not None:
                 await opencode.stop()
+            # Issue #88/#107: then the server — terminate, bounded wait, kill, plus
+            # its descendants, so "no orphan opencode process survives a clean
+            # daemon exit" holds for its tool processes too.
+            if opencode_server is not None:
+                await opencode_server.stop()
             db.close()
 
     app = FastAPI(
@@ -344,6 +374,7 @@ def create_app(
     app.state.oidc = oidc
     app.state.telemetry = telemetry
     app.state.opencode = opencode
+    app.state.opencode_server = opencode_server
 
     # `add_middleware` inserts at the front of the stack, so registration order is
     # reversed at request time: the last one added runs outermost. BearerAuthMiddleware

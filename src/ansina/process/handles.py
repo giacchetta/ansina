@@ -7,21 +7,14 @@ existing caller and test is unaffected by the move.
 
 `ProcessHandle`/`Spawner` are structural `Protocol`s (the same narrow-slice-of-the-
 stdlib pattern `heart.eval.provenance.GitRunner` already establishes) so the unit
-suite injects a fake with no real child process. `PipedProcessHandle`/
-`PipedSpawner` widen `ProcessHandle`/`Spawner` by inheritance — the same
-`TickController(TickLifecycle, Protocol)` / `ReadinessRegistry(ReadinessProbe,
-Protocol)` precedent (`heart/tick/loop.py`, `heart/tick/sources/daemon_state.py`)
-— for a caller that needs to read the child's own stdout/stderr as it streams,
-rather than only supervise its lifecycle; `ansina.opencode`'s one-shot runner
-(issue #75) is the first such caller.
+suite injects a fake with no real child process.
 
 This is also where the codebase's "the daemon itself never shells out" invariant
 (`heart.eval.provenance`'s own module docstring) is deliberately narrowed, not
 broken: `subprocess` is used here, but only ever reached via a module this
 project explicitly names as an exception — `ansina.dev` (reached once, at boot,
-before uvicorn binds a port) and `ansina.opencode` (reached at runtime, repeatedly
-— see that package's own module docstring for the further-widened invariant issue
-#75 introduces) — never from an arbitrary module.
+before uvicorn binds a port) and `ansina.opencode` (the supervised `opencode serve`
+and the `ps` lookups around it) — never from an arbitrary module.
 """
 
 from __future__ import annotations
@@ -29,7 +22,7 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import IO, Protocol
+from typing import Protocol
 
 
 class ProcessHandle(Protocol):
@@ -87,50 +80,3 @@ def spawn_subprocess(
 
 
 Sleeper = Callable[[float], None]
-
-
-class PipedProcessHandle(ProcessHandle, Protocol):
-    """`ProcessHandle` plus the child's own stdout/stderr pipes — the wider
-    capability a streaming reader (issue #75's line-delimited-JSON event loop)
-    needs, that a bare supervised child does not. `stdout`/`stderr` are read-only
-    `@property`s, not plain attributes — the same reason `ClassifiedOutcome.
-    expected` (`heart/eval/metrics.py`) is a `@property` on its own Protocol: a
-    plain-attribute Protocol member demands a *settable* field, and a real
-    `Popen`'s own `stdout`/`stderr` are themselves fixed once the child is
-    spawned.
-    """
-
-    @property
-    def stdout(self) -> IO[str] | None: ...
-
-    @property
-    def stderr(self) -> IO[str] | None: ...
-
-
-class PipedSpawner(Protocol):
-    """`(argv, env, cwd) -> PipedProcessHandle` — `Spawner`'s piped counterpart."""
-
-    def __call__(
-        self, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None
-    ) -> PipedProcessHandle: ...
-
-
-def spawn_piped_subprocess(
-    argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None
-) -> PipedProcessHandle:
-    """The one production `PipedSpawner`: `stdout`/`stderr` are pipes (`text=True`,
-    line-buffered via `bufsize=1`) rather than inherited, so a caller can read
-    each line as it arrives instead of only at exit — issue #75's streaming
-    JSON-event reader is the first caller. `start_new_session=True` for the
-    identical reason `spawn_subprocess` sets it.
-    """
-    return subprocess.Popen(
-        list(argv),
-        env=dict(env),
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        start_new_session=True,
-    )

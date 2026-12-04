@@ -2,28 +2,37 @@
 plus a terminal `RunOutcome` out. See issue #75.
 
 Deliberately a thin, forward-compatible envelope rather than a typed mirror of
-OpenCode's own `--format json` event vocabulary: the opencode.ai docs (checked
-while planning this issue) describe that output only as "raw JSON events,
-line-delimited," with no published event-type names or payload shapes. Per
-this codebase's own "verify, don't assume" discipline (the Vector-0.45.x pin,
-the v1-vs-v2 `--version` output shape), `parse_run_event` does not hard-code
-guessed type-string literals. It extracts whatever string the parsed JSON
-object carries under a `type` key (falling back to `event`) into `RunEvent.
-raw_type`, maps it through `_RAW_TYPE_TO_EVENT_TYPE` — intentionally empty
-today — and defaults anything unmapped to `RunEventType.OTHER`. `raw_type` is
-always preserved verbatim (truncated+redacted, like `payload`) even when
-`type` is `OTHER`, so no information is lost while the table is empty, and
-populating it later (against a real captured `opencode run --format json`
-sample) changes no downstream behavior for an event that was already
-classified `OTHER` — it only ever makes a previously-`OTHER` event more
-specific.
+OpenCode's whole event vocabulary (the opencode.ai docs describe `--format json`
+only as "raw JSON events, line-delimited"). `parse_run_event` extracts whatever
+string the parsed JSON object carries under a `type` key (falling back to `event`)
+into `RunEvent.raw_type`, maps it through `_RAW_TYPE_TO_EVENT_TYPE`, and defaults
+anything unmapped to `RunEventType.OTHER`. `raw_type` is always preserved verbatim
+(truncated+redacted, like `payload`), so classification only ever makes a
+previously-`OTHER` event more specific.
+
+Issue #90 populated the table from real v2.1.4 captures (committed under
+`tests/unit/opencode/fixtures/`): the CLI path's line-delimited JSON
+(`cli_tool_use.jsonl`, `cli_permission_denied.jsonl`) and the supervised server's
+SSE stream (`sse_*.txt`). **One table, keyed by raw type string, serves both
+runners**, so counts, Heart signals and telemetry see one vocabulary. Only
+members the captures justify exist. The two paths differ in shape: the CLI emits a
+single `tool_use` line per finished call, the server a `session.tool.called` then a
+`session.tool.success|failed`, so `TOOL_CALL` is "a tool call happened" in both
+(one per call) and `TOOL_RESULT` exists only on the SSE path.
+
+A permission denial is not its own raw type on either path: the CLI reports a
+`tool_use` whose `part.state.status` is `"error"` with `part.state.error` starting
+`"Permission denied"`, and the server a `session.tool.failed` whose
+`data.error.type` is `"permission.rejected"`. `parse_run_event` refines the
+table's result into `PERMISSION_DENIED` from those two real shapes, so a denied
+call counts as a denial (and `tally` still counts the CLI's denied call as a call).
 
 Mirrors `heart.tick.decision`'s own shape exactly — one module holding both
 the enum and the pure, `None`-returning parser (the issue's own "Reuses"
 section names that module explicitly): `parse_run_event` never logs, never
 raises, and never defaults a class the way `heart.tick.decision.
 parse_decision` does, because this module does not own the "how do we handle
-a line that doesn't parse" policy — `ansina.opencode.runner.OpencodeCliRunner`
+a line that doesn't parse" policy — `ansina.opencode.http_runner.OpencodeHttpRunner`
 does, counting a `None` result as skipped rather than fatal.
 """
 
@@ -41,21 +50,33 @@ class RunEventType(StrEnum):
     """The normalized classification every `RunEvent` carries. `OTHER` is the
     mandatory forward-compat fallback (issue #75's own acceptance criterion:
     "An unrecognized event type normalizes to `other` and is still counted").
-
-    No other member exists yet — see module docstring for why. `RunEvent.
-    raw_type` carries the real, as-emitted string regardless of how `type`
-    classifies, so nothing is lost while this enum stays this small.
+    Every other member is justified by a real capture (see module docstring).
     """
 
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    PERMISSION_DENIED = "permission_denied"
+    ERROR = "error"
+    TEXT = "text"
     OTHER = "other"
 
 
-# Raw `type`/`event` string -> `RunEventType`. Intentionally empty: see module
-# docstring. A caller that has captured a real `opencode run --format json`
-# sample should add entries here (e.g. `"tool_call": RunEventType.TOOL_CALL`,
-# adding that member alongside) rather than anywhere else — this is the one
-# place classification is decided.
-_RAW_TYPE_TO_EVENT_TYPE: Mapping[str, RunEventType] = {}
+_SSE_DENIAL_ERROR_TYPE = "permission.rejected"
+_CLI_DENIAL_PREFIX = "Permission denied"
+_CLI_TOOL_RAW_TYPE = "tool_use"
+
+# Raw `type`/`event` string -> `RunEventType`: the one place classification is
+# decided, shared by the CLI's JSON lines and the server's SSE events. `tool_use`
+# is the CLI's single per-call line; `session.tool.called` is the server's.
+_RAW_TYPE_TO_EVENT_TYPE: Mapping[str, RunEventType] = {
+    _CLI_TOOL_RAW_TYPE: RunEventType.TOOL_CALL,
+    "session.tool.called": RunEventType.TOOL_CALL,
+    "session.tool.success": RunEventType.TOOL_RESULT,
+    "session.tool.failed": RunEventType.TOOL_RESULT,
+    "session.execution.failed": RunEventType.ERROR,
+    "text": RunEventType.TEXT,
+    "session.text.ended": RunEventType.TEXT,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +128,7 @@ class RunRequest:
     """Everything one `AgentRunner.run()` call needs. `model`/`agent`/
     `auto_approve` are per-call overrides of `[opencode] model`/`agent`/
     `auto_approve` — `None` (the default for each) means "use the configured
-    value," not "omit the flag"; `ansina.opencode.runner.OpencodeCliRunner` is
+    value," not "omit the flag"; `ansina.opencode.http_runner.OpencodeHttpRunner` is
     what resolves that fallback, not this dataclass.
 
     `session_id`/`continue_last`/`fork` mirror `opencode run`'s own
@@ -152,6 +173,51 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _as_dict(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _is_permission_denial(parsed: Mapping[str, object]) -> bool:
+    """True for the two real denial shapes: the server's `data.error.type ==
+    "permission.rejected"` (a `session.tool.failed`) and the CLI's `part.state`
+    with `status == "error"` and an `error` string starting `"Permission denied"`.
+    """
+    error = _as_dict(_as_dict(parsed.get("data")).get("error"))
+    if error.get("type") == _SSE_DENIAL_ERROR_TYPE:
+        return True
+    state = _as_dict(_as_dict(parsed.get("part")).get("state"))
+    message = state.get("error")
+    return (
+        state.get("status") == "error"
+        and isinstance(message, str)
+        and message.startswith(_CLI_DENIAL_PREFIX)
+    )
+
+
+_DENIABLE = frozenset({RunEventType.TOOL_CALL, RunEventType.TOOL_RESULT})
+
+
+def _classify(raw_type: str, parsed: Mapping[str, object]) -> RunEventType:
+    event_type = _RAW_TYPE_TO_EVENT_TYPE.get(raw_type, RunEventType.OTHER)
+    if event_type in _DENIABLE and _is_permission_denial(parsed):
+        return RunEventType.PERMISSION_DENIED
+    return event_type
+
+
+def tally(event: RunEvent) -> tuple[int, int]:
+    """`(tool_calls, permission_denials)` this one event contributes to a run's
+    `tool_call_count`/`permission_denied_count`: one tool call is counted once on
+    both paths. The server's denial is a `session.tool.failed` that follows an
+    already-counted `session.tool.called`, but the CLI's denied `tool_use` is the
+    only line for that call, so it counts as both a call and a denial.
+    """
+    denied = event.type is RunEventType.PERMISSION_DENIED
+    called = event.type is RunEventType.TOOL_CALL or (
+        denied and event.raw_type == _CLI_TOOL_RAW_TYPE
+    )
+    return int(called), int(denied)
+
+
 def parse_run_event(
     line: str, *, max_event_bytes: int, sequence: int
 ) -> RunEvent | None:
@@ -183,7 +249,7 @@ def parse_run_event(
     if not isinstance(raw_type, str):
         raw_type = ""
 
-    event_type = _RAW_TYPE_TO_EVENT_TYPE.get(raw_type, RunEventType.OTHER)
+    event_type = _classify(raw_type, parsed)
     payload = redact(_truncate_utf8(stripped, max_event_bytes))
     redacted_raw_type = redact(_truncate_utf8(raw_type, max_event_bytes))
     return RunEvent(

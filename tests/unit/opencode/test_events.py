@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -14,7 +15,10 @@ from ansina.opencode.events import (
     RunStatus,
     _truncate_utf8,
     parse_run_event,
+    tally,
 )
+
+_FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture(autouse=True)
@@ -57,10 +61,10 @@ def test_json_scalar_line_returns_none() -> None:
     assert parse_run_event("42", max_event_bytes=1024, sequence=0) is None
 
 
-def test_recognized_object_normalizes_to_other_with_raw_type_preserved() -> None:
-    """The lookup table is intentionally empty today (see module docstring) —
-    every `type` value normalizes to `OTHER`, but `raw_type` still carries
-    the real, as-emitted string, so no information is lost.
+def test_unrecognized_object_normalizes_to_other_with_raw_type_preserved() -> None:
+    """A `type` the table does not know (`tool_call` is not a real OpenCode
+    type) normalizes to `OTHER`, but `raw_type` still carries the real,
+    as-emitted string, so no information is lost.
     """
     line = json.dumps({"type": "tool_call", "detail": "ls -la"})
 
@@ -244,3 +248,135 @@ def test_run_event_fields() -> None:
     assert event.raw_type == "x"
     assert event.payload == "{}"
     assert event.sequence == 5
+
+
+# --- classification against real captures (issue #90) ----------------------------
+
+
+def _cli_lines(name: str) -> list[str]:
+    return (_FIXTURES / name).read_text().splitlines()
+
+
+def _sse_lines(name: str, *, session_id: str | None = None) -> list[str]:
+    """The `data:` JSON lines of an SSE capture, optionally only one session's."""
+    lines = [
+        raw.removeprefix("data: ")
+        for raw in (_FIXTURES / name).read_text().splitlines()
+        if raw.startswith("data: ")
+    ]
+    if session_id is None:
+        return lines
+    return [
+        ln
+        for ln in lines
+        if json.loads(ln).get("data", {}).get("sessionID") == session_id
+    ]
+
+
+def _replay(lines: list[str]) -> list[RunEvent]:
+    events = [
+        parse_run_event(line, max_event_bytes=1_000_000, sequence=i)
+        for i, line in enumerate(lines)
+    ]
+    assert all(event is not None for event in events)
+    return [event for event in events if event is not None]
+
+
+def _totals(events: list[RunEvent]) -> tuple[int, int]:
+    pairs = [tally(event) for event in events]
+    return sum(p[0] for p in pairs), sum(p[1] for p in pairs)
+
+
+def test_cli_capture_with_tool_calls_is_classified_and_counted() -> None:
+    events = _replay(_cli_lines("cli_tool_use.jsonl"))
+
+    assert [(e.raw_type, e.type) for e in events] == [
+        ("step_start", RunEventType.OTHER),
+        ("tool_use", RunEventType.TOOL_CALL),
+        ("tool_use", RunEventType.TOOL_CALL),
+        ("step_finish", RunEventType.OTHER),
+        ("step_start", RunEventType.OTHER),
+        ("text", RunEventType.TEXT),
+    ]
+    assert _totals(events) == (2, 0)
+
+
+def test_cli_capture_with_a_denied_tool_call_counts_a_call_and_a_denial() -> None:
+    events = _replay(_cli_lines("cli_permission_denied.jsonl"))
+
+    denied = [e for e in events if e.type is RunEventType.PERMISSION_DENIED]
+    assert len(denied) == 1 and denied[0].raw_type == "tool_use"
+    assert _totals(events) == (1, 1)
+
+
+def test_sse_capture_with_a_denied_tool_counts_each_call_once() -> None:
+    lines = _sse_lines("sse_tool_denied.txt")
+    session_id = json.loads(next(ln for ln in lines if '"session.created"' in ln))[
+        "data"
+    ]["sessionID"]
+    events = _replay(_sse_lines("sse_tool_denied.txt", session_id=session_id))
+
+    by_type = [e.type for e in events if e.raw_type.startswith("session.tool.")]
+    assert RunEventType.PERMISSION_DENIED in by_type
+    assert RunEventType.TOOL_RESULT in by_type  # the allowed read's success
+    # Two calls were made (one allowed, one denied); the denial is not a third.
+    assert _totals(events) == (2, 1)
+
+
+def test_sse_text_and_terminal_events_are_classified() -> None:
+    succeeded = _replay(_sse_lines("sse_succeeded.txt"))
+    failed = _replay(_sse_lines("sse_failed.txt"))
+
+    assert {e.raw_type for e in succeeded if e.type is RunEventType.TEXT} == {
+        "session.text.ended"
+    }
+    assert [e.type for e in failed if e.raw_type == "session.execution.failed"] == [
+        RunEventType.ERROR
+    ]
+    assert _totals(succeeded) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        # A tool failure that is not a denial stays a plain result.
+        {"type": "session.tool.failed", "data": {"error": {"type": "other"}}},
+        {"type": "session.tool.failed", "data": "not-a-dict"},
+        {"type": "session.tool.failed"},
+        # CLI: error status without the denial prefix, a non-string error, a
+        # non-error status that nonetheless carries the prefix.
+        {"type": "tool_use", "part": {"state": {"status": "error", "error": "boom"}}},
+        {"type": "tool_use", "part": {"state": {"status": "error", "error": 1}}},
+        {
+            "type": "tool_use",
+            "part": {"state": {"status": "completed", "error": "Permission denied"}},
+        },
+    ],
+)
+def test_non_denials_are_never_classified_as_permission_denied(
+    payload: dict[str, object],
+) -> None:
+    event = parse_run_event(json.dumps(payload), max_event_bytes=4096, sequence=0)
+
+    assert event is not None
+    assert event.type is not RunEventType.PERMISSION_DENIED
+
+
+def test_a_denial_shape_on_an_unrelated_type_is_not_a_denial() -> None:
+    line = json.dumps(
+        {"type": "text", "data": {"error": {"type": "permission.rejected"}}}
+    )
+
+    event = parse_run_event(line, max_event_bytes=4096, sequence=0)
+
+    assert event is not None and event.type is RunEventType.TEXT
+
+
+def test_tally_of_unclassified_and_result_events_is_zero() -> None:
+    for event_type in (
+        RunEventType.OTHER,
+        RunEventType.TOOL_RESULT,
+        RunEventType.ERROR,
+    ):
+        event = RunEvent(type=event_type, raw_type="x", payload="{}", sequence=0)
+        assert tally(event) == (0, 0)

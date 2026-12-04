@@ -1,0 +1,18 @@
+data: {"id":"evt_23cd38da7001NvmSYLH8w1x6HK","type":"server.connected","data":{}}
+
+: heartbeat
+
+data: {"id":"evt_23cd3a55c0018Z1yIc5tGHEtjE","created":1796316833116,"type":"session.created","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","slug":"proud-engine","version":"2.1.4","projectID":"555b898707d05764a7634093271e44517404ea2f","location":{"directory":"/workspace"},"subpath":"","model":{"id":"nope","providerID":"nope"}},"durable":{"aggregateID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","seq":0,"version":1}}
+
+data: {"id":"evt_23cd3baf00012ldnGQfQUx8JlV","created":1796316838640,"type":"session.inbox.enqueued","location":{"directory":"/workspace"},"data":{"inboxID":"msg_23cd3baef001EAJ2hYcCZn0Gsk","sessionID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","item":{"type":"user","payload":{"text":"hi"},"delivery":"steer"}},"durable":{"aggregateID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","seq":1,"version":1}}
+
+data: {"id":"evt_23cd3baf2001tAeyKCzVIk69Lb","created":1796316838642,"type":"session.execution.started","data":{"sessionID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2"},"durable":{"aggregateID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","seq":2,"version":1}}
+
+data: {"id":"evt_23cd3baf6001Bvlu0ce8uPgf6w","created":1796316838646,"metadata":{"instructions":{"initial":true}},"type":"session.instructions.updated","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","delta":{"core/codemode":"e6428fd7742161f6c3a6c86e53cbbe2c6e4dcc462bbf1a1a07bc4fcbeb9e0b0b","core/skill-guidance":"8394362d28c82fa4d13c7a9f5568c05680f6687e07db8f426a0e3c92f3027dc9","core/date":"285bf8d17a724c7af9d24e3af9d5087d9858433a7ee4e6be2fcb70b8a4aa8cb7","core/environment":"3aa977269f799e3febfbc8557a8595411dacaa6bf823ac8218d3868733a679d1"}},"durable":{"aggregateID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","seq":3,"version":2}}
+
+data: {"id":"evt_23cd3baf7001qwyitYdmBv3aY6","created":1796316838647,"type":"session.inbox.delivered","location":{"directory":"/workspace"},"data":{"sessionID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","inboxID":"msg_23cd3baef001EAJ2hYcCZn0Gsk"},"durable":{"aggregateID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","seq":4,"version":1}}
+
+data: {"id":"evt_23cd3bafb001n73CKicP3Gcr4N","created":1796316838651,"type":"session.execution.failed","data":{"sessionID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","error":{"type":"provider.no-route","message":"Model unavailable: nope/nope"}},"durable":{"aggregateID":"ses_dc32c5aa5ffeNxGdJ2f4ZShUJ2","seq":5,"version":1}}
+
+: heartbeat
+

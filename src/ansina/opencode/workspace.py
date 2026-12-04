@@ -11,6 +11,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from ansina.config.settings import Settings
+from ansina.logging import get_logger
+from ansina.opencode.agents_md import sync_agents_md
+from ansina.opencode.skills import sync_skills
+
+logger = get_logger(__name__)
 
 _ISOLATED_HOME_DIR_NAME = ".home"
 
@@ -41,3 +46,16 @@ def ensure_workspace(settings: Settings) -> Path | None:
     if opencode.isolate_home:
         isolated_home(settings).mkdir(parents=True, exist_ok=True)
     return workspace
+
+
+def provision_workspace(settings: Settings) -> None:
+    """The operator-owned passthroughs, copied into the workspace once per start,
+    before the supervised server first spawns: the `skills_dir` mirror and OpenCode's
+    own `AGENTS.md`. Each is independent — one failing is logged and never stops the
+    other (nor the server; `OpencodeServer.start` also catches anything that escapes).
+    """
+    for label, sync in (("skills", sync_skills), ("AGENTS.md", sync_agents_md)):
+        try:
+            sync(settings)
+        except Exception:
+            logger.exception(f"opencode {label} provisioning failed")

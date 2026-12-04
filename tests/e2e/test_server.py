@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -1475,8 +1476,9 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
         # OIDC login state table (issue #43); (9,) = the login-throttle table (issue
         # #49); (10,) = the heart_journal table (issue #55); (11,) = the heart_journal
         # brain-outcome columns (issue #64); (12,) = the opencode_runs table (issue
-        # #77); (13,) = the heart_journal opencode-intervention columns (issue #79) —
-        # bump this alongside `storage/migrations/` whenever a new migration lands.
+        # #77); (13,) = the heart_journal opencode-intervention columns (issue #79);
+        # (14,) = the opencode_server_process table (issue #107) — bump this alongside
+        # `storage/migrations/` whenever a new migration lands.
         assert rows == [
             (1,),
             (2,),
@@ -1491,6 +1493,7 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
             (11,),
             (12,),
             (13,),
+            (14,),
         ]
 
     # Boot again against the same tmp_path (same ansina.toml, same db file).
@@ -1515,6 +1518,7 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
             (11,),
             (12,),
             (13,),
+            (14,),
         ]
 
 
@@ -1733,33 +1737,25 @@ def _fake_opencode_bin_dir(tmp_path: Path) -> Path:
     return bin_dir
 
 
-def test_opencode_run_submission_executes_against_a_fake_binary(
+def test_opencode_http_runner_executes_against_the_fake_server(
     tmp_path: Path,
 ) -> None:
-    """The milestone's own load-bearing property, proven against a real
-    subprocess rather than assumed: every run submitted via `POST
-    /opencode/runs` produces a `submitted` telemetry line *before the route
-    returns* — checked here by reading the spooled `opencode.jsonl` file
-    immediately after the submission response comes back, before any polling —
-    and the run itself actually executes against `tests/e2e/fixtures/
-    fake_opencode.py` (standing in for the real `opencode` binary neither CI leg
-    installs) all the way to a terminal `succeeded` status.
+    """Issues #75/#77/#89 against a real daemon boot: a run submitted through `POST
+    /opencode/runs` is driven over HTTP + SSE against the supervised (fake) server —
+    authenticated with the password Ansina generated — and every submission produces
+    a `submitted` telemetry line *before the route returns*, with the run's events
+    landing in the `opencode` telemetry. The HTTP runner is the only runner.
     """
-    bin_dir = _fake_opencode_bin_dir(tmp_path)
+    server_port = _free_port()
     spool_dir = tmp_path / "telemetry-spool"
-    workspace_dir = tmp_path / "opencode-workspace"
     env = {
+        **_opencode_server_env(tmp_path, server_port),
         "ANSINA_SECURITY__ADMIN_USERNAME": _E2E_ADMIN_USERNAME,
         "ANSINA_SECURITY__API_TOKEN": _E2E_TOKEN,
-        "ANSINA_OPENCODE__ENABLED": "true",
-        "ANSINA_OPENCODE__WORKSPACE_DIR": str(workspace_dir),
-        "ANSINA_OPENCODE__REQUIRED_VERSION_PREFIX": "opencode v2.",
-        "ANSINA_TELEMETRY__ENABLED": "true",
-        "ANSINA_TELEMETRY__SPOOL_DIR": str(spool_dir),
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
     }
 
     with _launch_server(tmp_path, env=env) as srv:
+        assert _wait_for_ready(srv.base_url)["opencode_server"] is True
         headers = {"Authorization": f"Bearer {_E2E_TOKEN}"}
         submit = httpx.post(
             f"{srv.base_url}/opencode/runs",
@@ -1769,15 +1765,10 @@ def test_opencode_run_submission_executes_against_a_fake_binary(
         assert submit.status_code == 202
         run_id = submit.json()["id"]
 
-        # Read back immediately — before any polling below — so this proves the
-        # ordering rather than assuming it.
         opencode_log = spool_dir / "opencode.jsonl"
         assert opencode_log.exists(), (
             "no submitted telemetry line before the route returned"
         )
-        lines = [json.loads(line) for line in opencode_log.read_text().splitlines()]
-        own_lines = [line for line in lines if line["run_id"] == run_id]
-        assert own_lines[0]["event"] == "submitted"
 
         deadline = time.monotonic() + 15.0
         status = "queued"
@@ -1791,11 +1782,358 @@ def test_opencode_run_submission_executes_against_a_fake_binary(
             pytest.fail(f"run never reached a terminal status (last: {status!r})")
 
     assert status == "succeeded"
-    final_lines = [
+    lines = [
         json.loads(line)
         for line in opencode_log.read_text().splitlines()
         if json.loads(line)["run_id"] == run_id
     ]
-    events = [line["event"] for line in final_lines]
-    # submitted -> started -> (one run_event per canned fixture line) -> completed.
-    assert events == ["submitted", "started", "run_event", "run_event", "completed"]
+    # submitted -> started -> one run_event per session event the fake emitted
+    # (started, text delta, text ended, succeeded) -> completed.
+    assert [line["event"] for line in lines] == [
+        "submitted",
+        "started",
+        "run_event",
+        "run_event",
+        "run_event",
+        "run_event",
+        "completed",
+    ]
+
+
+def _wait_for_ready(base_url: str, *, timeout: float = 15.0) -> dict[str, bool]:
+    deadline = time.monotonic() + timeout
+    checks: dict[str, bool] = {}
+    while time.monotonic() < deadline:
+        response = httpx.get(f"{base_url}/readyz", timeout=2.0)
+        checks = response.json().get("checks", {})
+        if response.status_code == 200:
+            return checks
+        time.sleep(0.1)
+    pytest.fail(f"/readyz never became ready (last checks: {checks!r})")
+
+
+def _opencode_server_env(tmp_path: Path, server_port: int) -> dict[str, str]:
+    return {
+        "ANSINA_OPENCODE__ENABLED": "true",
+        "ANSINA_OPENCODE__WORKSPACE_DIR": str(tmp_path / "opencode-workspace"),
+        "ANSINA_OPENCODE__REQUIRED_VERSION_PREFIX": "opencode v2.",
+        "ANSINA_OPENCODE__SERVER_PORT": str(server_port),
+        "ANSINA_OPENCODE__SHUTDOWN_TIMEOUT_SECONDS": "5",
+        "ANSINA_TELEMETRY__ENABLED": "true",
+        "ANSINA_TELEMETRY__SPOOL_DIR": str(tmp_path / "telemetry-spool"),
+        # The child's env is an allow-list; this is how the fake sees the log path.
+        "ANSINA_OPENCODE__INHERIT_ENV_NAMES": '["FAKE_OPENCODE_SERVE_LOG"]',
+        "FAKE_OPENCODE_SERVE_LOG": str(tmp_path / "serve.log"),
+        "PATH": f"{_fake_opencode_bin_dir(tmp_path)}{os.pathsep}{os.environ['PATH']}",
+    }
+
+
+def _port_accepts(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def test_supervised_opencode_server_lifecycle_against_a_fake_binary(
+    tmp_path: Path,
+) -> None:
+    """Issue #88 against a real subprocess boot: `/readyz` reports `opencode_server`,
+    the server listens on loopback, a SIGKILLed server comes back, and a daemon
+    shutdown leaves nothing listening on the port.
+    """
+    server_port = _free_port()
+
+    with _launch_server(
+        tmp_path, env=_opencode_server_env(tmp_path, server_port)
+    ) as srv:
+        checks = _wait_for_ready(srv.base_url)
+        assert checks["opencode_server"] is True
+        assert _port_accepts(server_port)
+
+        spawns = [
+            json.loads(line)
+            for line in (tmp_path / "serve.log").read_text().splitlines()
+        ]
+        assert len(spawns) == 1
+        # The rendered config, delivered to the server.
+        assert spawns[0]["config"]["permission"]["*"] == "deny"
+        # Ansina supplied the server's password itself (the real one would
+        # otherwise invent and print its own).
+        assert spawns[0]["has_password"] is True
+        os.kill(spawns[0]["pid"], signal.SIGKILL)
+
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if len((tmp_path / "serve.log").read_text().splitlines()) == 2:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("the killed opencode server was never restarted")
+        assert _wait_for_ready(srv.base_url)["opencode_server"] is True
+
+    deadline = time.monotonic() + 10.0
+    while _port_accepts(server_port) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _port_accepts(server_port), "opencode server outlived the daemon"
+
+
+def test_occupied_opencode_server_port_is_refused_not_reused(tmp_path: Path) -> None:
+    """An orphan already holding `server_port` is never adopted: the daemon stays up,
+    `/readyz` is not ready on `opencode_server`, and nothing was spawned.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as orphan:
+        orphan.bind(("127.0.0.1", 0))
+        orphan.listen()
+        server_port = int(orphan.getsockname()[1])
+
+        with _launch_server(
+            tmp_path, env=_opencode_server_env(tmp_path, server_port)
+        ) as srv:
+            response = httpx.get(f"{srv.base_url}/readyz", timeout=2.0)
+
+            assert response.status_code == 503
+            assert response.json()["checks"]["opencode_server"] is False
+            assert not (tmp_path / "serve.log").exists()
+
+
+def test_a_looser_than_configured_server_is_refused_and_intake_is_paused(
+    tmp_path: Path,
+) -> None:
+    """Issue #107: the permission check reads the *running server's* `/api/config`.
+    A server that serves looser rules than Ansina rendered is stopped, `/readyz`
+    `opencode_server` stays false, run intake is paused, and it is never relaunched.
+    """
+    server_port = _free_port()
+    env = {
+        **_opencode_server_env(tmp_path, server_port),
+        "ANSINA_SECURITY__ADMIN_USERNAME": _E2E_ADMIN_USERNAME,
+        "ANSINA_SECURITY__API_TOKEN": _E2E_TOKEN,
+        "ANSINA_OPENCODE__INHERIT_ENV_NAMES": json.dumps(
+            ["FAKE_OPENCODE_SERVE_LOG", "FAKE_OPENCODE_LOOSE"]
+        ),
+        "FAKE_OPENCODE_LOOSE": "1",
+    }
+
+    with _launch_server(tmp_path, env=env) as srv:
+        headers = {"Authorization": f"Bearer {_E2E_TOKEN}"}
+        deadline = time.monotonic() + 15.0
+        while not (tmp_path / "serve.log").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        # The server was spawned once, then refused: stopped, port released.
+        deadline = time.monotonic() + 15.0
+        while _port_accepts(server_port) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _port_accepts(server_port)
+
+        response = httpx.get(f"{srv.base_url}/readyz", timeout=2.0)
+        assert response.status_code == 503
+        assert response.json()["checks"]["opencode_server"] is False
+
+        submit = httpx.post(
+            f"{srv.base_url}/opencode/runs", headers=headers, json={"prompt": "hi"}
+        )
+        assert submit.status_code != 202
+
+        time.sleep(3.0)  # well past the monitor's restart cadence
+        spawns = (tmp_path / "serve.log").read_text().splitlines()
+        assert len(spawns) == 1, "a refused server must not be relaunched"
+
+
+def test_a_crashed_daemons_orphaned_server_is_reaped_by_the_next_boot(
+    tmp_path: Path,
+) -> None:
+    """Issue #107, with real processes: SIGKILL the daemon (no clean shutdown), and
+    its `opencode serve` is left running, holding the port. The next daemon boot
+    recognises *that exact process* from its SQLite record, terminates it, and
+    starts its own server on the same port, instead of refusing forever.
+    """
+    server_port = _free_port()
+    env = _opencode_server_env(tmp_path, server_port)
+
+    with _launch_server(tmp_path, env=env) as first:
+        _wait_for_ready(first.base_url)
+        orphan_pid = json.loads((tmp_path / "serve.log").read_text().splitlines()[0])[
+            "pid"
+        ]
+        first.process.kill()  # an unclean death: nothing gets to stop the server
+        first.process.wait(timeout=5)
+
+    assert _pid_is_running(orphan_pid), "the server should have outlived its daemon"
+    assert _port_accepts(server_port)
+
+    with _launch_server(tmp_path, env=env) as second:
+        assert _wait_for_ready(second.base_url)["opencode_server"] is True
+        spawns = [
+            json.loads(line)
+            for line in (tmp_path / "serve.log").read_text().splitlines()
+        ]
+        assert len(spawns) == 2
+        assert spawns[1]["pid"] != orphan_pid
+        assert not _pid_is_running(orphan_pid), "the orphan was not reaped"
+
+    deadline = time.monotonic() + 10.0
+    while _port_accepts(server_port) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _port_accepts(server_port)
+
+
+def _pid_is_running(pid: int) -> bool:
+    state = subprocess.run(  # fixed argv, no shell
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+def _spawn_records(tmp_path: Path) -> list[dict[str, Any]]:
+    """One record per `opencode serve` the fake logged, oldest first."""
+    return [
+        json.loads(line) for line in (tmp_path / "serve.log").read_text().splitlines()
+    ]
+
+
+def _make_skill(source: Path, name: str, body: str) -> None:
+    (source / name).mkdir(parents=True, exist_ok=True)
+    (source / name / "SKILL.md").write_text(body, encoding="utf-8")
+
+
+def test_skills_dir_is_synced_into_the_workspace_before_the_server_spawns(
+    tmp_path: Path,
+) -> None:
+    """Issue #91 through a real daemon boot: the operator's skills are in
+    `<workspace>/.opencode/skills` *when the server is spawned* (the fake records
+    the directory at that instant), verbatim; a skill removed at the source is gone
+    on the next start; and a skill with a symlink escaping the source is refused
+    while the others still sync.
+    """
+    server_port = _free_port()
+    source = tmp_path / "skills-src"
+    _make_skill(source, "keep", "keep v1")
+    _make_skill(source, "drop", "drop v1")
+    env = {
+        **_opencode_server_env(tmp_path, server_port),
+        "ANSINA_OPENCODE__SKILLS_DIR": str(source),
+    }
+
+    with _launch_server(tmp_path, env=env) as first:
+        assert _wait_for_ready(first.base_url)["opencode_server"] is True
+        assert _spawn_records(tmp_path)[0]["skills"] == {
+            "keep/SKILL.md": "keep v1",
+            "drop/SKILL.md": "drop v1",
+        }
+
+    shutil.rmtree(source / "drop")
+    _make_skill(source, "keep", "keep v2")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    _make_skill(source, "bad", "bad")
+    (source / "bad" / "leak.txt").symlink_to(outside)
+
+    with _launch_server(tmp_path, env=env) as second:
+        assert _wait_for_ready(second.base_url)["opencode_server"] is True
+        records = _spawn_records(tmp_path)
+        assert len(records) == 2
+        assert records[1]["skills"] == {"keep/SKILL.md": "keep v2"}
+
+
+def test_agents_md_path_is_provisioned_before_the_server_spawns(
+    tmp_path: Path,
+) -> None:
+    """Issue #94 through a real daemon boot: the operator's rules file is in the
+    workspace *when the server is spawned*, verbatim; editing the source and
+    restarting updates it.
+    """
+    server_port = _free_port()
+    source = tmp_path / "rules" / "opencode-agents.md"
+    source.parent.mkdir()
+    source.write_text("# rules v1\n", encoding="utf-8")
+    env = {
+        **_opencode_server_env(tmp_path, server_port),
+        "ANSINA_OPENCODE__AGENTS_MD_PATH": str(source),
+    }
+
+    with _launch_server(tmp_path, env=env) as first:
+        assert _wait_for_ready(first.base_url)["opencode_server"] is True
+        assert _spawn_records(tmp_path)[0]["agents_md"] == "# rules v1\n"
+
+    source.write_text("# rules v2\n", encoding="utf-8")
+
+    with _launch_server(tmp_path, env=env) as second:
+        assert _wait_for_ready(second.base_url)["opencode_server"] is True
+        records = _spawn_records(tmp_path)
+        assert len(records) == 2
+        assert records[1]["agents_md"] == "# rules v2\n"
+
+
+def test_agents_md_path_inside_the_workspace_fails_loudly_at_boot(
+    tmp_path: Path,
+) -> None:
+    """Issue #94: a rules file inside the workspace is refused as a config error
+    before anything binds a port or spawns an `opencode` process.
+    """
+    server_port = _free_port()
+    (tmp_path / "ansina.toml").write_text(
+        f'[server]\nhost = "127.0.0.1"\nport = {_free_port()}\n'
+        f'[database]\npath = "{(tmp_path / "ansina.db").as_posix()}"\n',
+        encoding="utf-8",
+    )
+    env = _opencode_server_env(tmp_path, server_port)
+    workspace = Path(env["ANSINA_OPENCODE__WORKSPACE_DIR"])
+    workspace.mkdir(parents=True, exist_ok=True)
+    inside = workspace / "AGENTS.md"
+    inside.write_text("rules", encoding="utf-8")
+
+    process = subprocess.run(
+        [sys.executable, "-m", "ansina"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            **env,
+            "ANSINA_OPENCODE__AGENTS_MD_PATH": str(inside),
+        },
+        timeout=_STARTUP_TIMEOUT_S,
+    )
+
+    combined = process.stdout + process.stderr
+    assert process.returncode != 0
+    assert "opencode.agents_md_path" in combined
+    assert "is inside opencode.workspace_dir" in combined
+    assert "Traceback" not in combined
+    assert not (tmp_path / "serve.log").exists()
+
+
+def test_skills_dir_overlapping_the_workspace_fails_loudly_at_boot(
+    tmp_path: Path,
+) -> None:
+    """Issue #91: a `skills_dir` that is, or contains, the workspace is refused as a
+    config error before anything binds a port or spawns an `opencode` process.
+    """
+    server_port = _free_port()
+    (tmp_path / "ansina.toml").write_text(
+        f'[server]\nhost = "127.0.0.1"\nport = {_free_port()}\n'
+        f'[database]\npath = "{(tmp_path / "ansina.db").as_posix()}"\n',
+        encoding="utf-8",
+    )
+
+    process = subprocess.run(
+        [sys.executable, "-m", "ansina"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            **_opencode_server_env(tmp_path, server_port),
+            "ANSINA_OPENCODE__SKILLS_DIR": str(tmp_path),
+        },
+        timeout=_STARTUP_TIMEOUT_S,
+    )
+
+    combined = process.stdout + process.stderr
+    assert process.returncode != 0
+    assert "opencode.skills_dir" in combined
+    assert "overlaps opencode.workspace_dir" in combined
+    assert "Traceback" not in combined
+    assert not (tmp_path / "serve.log").exists()

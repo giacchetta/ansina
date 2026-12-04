@@ -1,0 +1,33 @@
+name: Server
+
+# Draft-PR gate: lint, format, strict types and unit tests on Ubuntu only.
+# E2E is run locally in the developer sandbox before pushing; the full
+# cross-OS E2E runs once the PR is ready (see e2e-ubuntu.yml / e2e-macos.yml).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, converted_to_draft]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    if: github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.14"
+      - run: uv sync --locked --all-groups
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest tests/unit

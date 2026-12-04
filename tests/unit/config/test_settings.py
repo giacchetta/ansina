@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -1424,6 +1425,8 @@ def test_opencode_defaults(clean_env: None, tmp_cwd: Path) -> None:
     assert opencode.model == ""
     assert opencode.agent == ""
     assert opencode.auto_approve is True
+    assert opencode.server_port == 4096
+    assert opencode.server_startup_timeout_seconds == 30.0
 
     permission = opencode.permission
     assert permission.default == "deny"
@@ -1446,6 +1449,7 @@ def test_opencode_defaults(clean_env: None, tmp_cwd: Path) -> None:
         "ssh *",
         "git push*",
     )
+    assert permission.bash_deny == ()
     assert permission.webfetch == "deny"
     assert permission.websearch == "deny"
     assert permission.external_directory == "deny"
@@ -1562,6 +1566,39 @@ def test_opencode_permission_env_vars_round_trip(
     assert permission.additional == {"glob": "allow", "grep": "deny"}
 
 
+def test_opencode_bash_denylist_mode_and_bash_deny_load_from_env(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__BASH", "denylist")
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__BASH_DENY", '["npm publish*"]')
+
+    permission = load_settings().opencode.permission
+
+    assert permission.bash == "denylist"
+    assert permission.bash_deny == ("npm publish*",)
+
+
+@pytest.mark.parametrize("key", ["bash", "shell"])
+def test_opencode_bash_denylist_refuses_additional_naming_bash(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__BASH", "denylist")
+    monkeypatch.setenv(
+        "ANSINA_OPENCODE__PERMISSION__ADDITIONAL", f'{{"{key}": "allow"}}'
+    )
+
+    with pytest.raises(ConfigError, match="mandatory deny floor"):
+        load_settings()
+
+
+def test_opencode_additional_may_name_bash_outside_denylist_mode(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__ADDITIONAL", '{"bash": "deny"}')
+
+    assert load_settings().opencode.permission.additional == {"bash": "deny"}
+
+
 def test_opencode_provider_api_key_in_toml_file_rejected(
     clean_env: None, tmp_cwd: Path
 ) -> None:
@@ -1607,6 +1644,52 @@ def test_opencode_inherit_env_names_accepts_a_safe_name(
     settings = load_settings()
 
     assert settings.opencode.inherit_env_names == ("CUSTOM_PROXY",)
+
+
+def test_opencode_secret_env_names_defaults_to_empty(
+    clean_env: None, tmp_cwd: Path
+) -> None:
+    assert load_settings().opencode.secret_env_names == ()
+
+
+def test_opencode_secret_env_names_accepts_token_shaped_names(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "ANSINA_OPENCODE__SECRET_ENV_NAMES", '["MULTICA_TOKEN", "GITHUB_TOKEN"]'
+    )
+
+    settings = load_settings()
+
+    assert settings.opencode.secret_env_names == ("MULTICA_TOKEN", "GITHUB_TOKEN")
+
+
+@pytest.mark.parametrize(
+    "ansina_name", ["ANSINA_SECURITY__API_TOKEN", "ansina_brain__api_key"]
+)
+def test_opencode_secret_env_names_rejects_an_ansina_name(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, ansina_name: str
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__SECRET_ENV_NAMES", f'["{ansina_name}"]')
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.secret_env_names" in str(exc_info.value)
+
+
+def test_opencode_a_name_in_both_env_lists_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__INHERIT_ENV_NAMES", '["CUSTOM_PROXY"]')
+    monkeypatch.setenv("ANSINA_OPENCODE__SECRET_ENV_NAMES", '["CUSTOM_PROXY"]')
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    message = str(exc_info.value)
+    assert "CUSTOM_PROXY" in message
+    assert "inherit_env_names" in message
 
 
 def test_opencode_workspace_inside_an_ansina_checkout_is_rejected(
@@ -1736,6 +1819,282 @@ def test_opencode_workspace_check_is_skipped_when_disabled(
     assert settings.opencode.workspace_dir == fake_checkout / "workspace"
 
 
+def _enable_opencode(
+    tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, **env: str
+) -> None:
+    monkeypatch.setenv("ANSINA_TELEMETRY__ENABLED", "true")
+    monkeypatch.setenv("ANSINA_OPENCODE__ENABLED", "true")
+    monkeypatch.setenv("ANSINA_OPENCODE__WORKSPACE_DIR", str(tmp_cwd / "workspace"))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+def test_opencode_skills_dir_unset_or_empty_means_none(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    _enable_opencode(tmp_cwd, monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("ANSINA_OPENCODE__SKILLS_DIR", raw)
+
+    assert load_settings().opencode.skills_dir is None
+
+
+def test_opencode_skills_dir_expands_user_home_and_resolves(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_cwd / "home"
+    (home / "ansina-skills").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__SKILLS_DIR="~/ansina-skills"
+    )
+
+    assert load_settings().opencode.skills_dir == (home / "ansina-skills").resolve()
+
+
+def test_opencode_skills_dir_accepts_a_path_object(tmp_cwd: Path) -> None:
+    (tmp_cwd / "skills").mkdir()
+
+    settings = OpencodeSettings(skills_dir=tmp_cwd / "skills")
+
+    assert settings.skills_dir == (tmp_cwd / "skills").resolve()
+
+
+def test_opencode_skills_dir_rejects_a_non_path_value() -> None:
+    with pytest.raises(ValueError, match="must be a path"):
+        OpencodeSettings(skills_dir=5)  # type: ignore[arg-type]
+
+
+def test_opencode_skills_dir_that_is_not_a_directory_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__SKILLS_DIR=str(tmp_cwd / "missing")
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "is not a directory" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "relative", ["workspace", "workspace/skills", "."], ids=["is", "inside", "contains"]
+)
+def test_opencode_skills_dir_overlapping_the_workspace_is_rejected(
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: str,
+) -> None:
+    (tmp_cwd / "workspace" / "skills").mkdir(parents=True)
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__SKILLS_DIR=str(tmp_cwd / relative),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "overlaps opencode.workspace_dir" in str(exc_info.value)
+
+
+def test_opencode_skills_dir_inside_an_ansina_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_cwd / "fake-ansina"
+    (fake_checkout / "skills").mkdir(parents=True)
+    (fake_checkout / "pyproject.toml").write_text(
+        '[project]\nname = "ansina"\n', encoding="utf-8"
+    )
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__SKILLS_DIR=str(fake_checkout / "skills"),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "is, or is inside, an ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_skills_dir_containing_this_running_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ansina.config.settings as settings_module
+
+    checkout_root = settings_module._repo_root_named(
+        Path(settings_module.__file__).resolve(), "ansina"
+    )
+    assert checkout_root is not None, "this test must run from a real ansina checkout"
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__SKILLS_DIR=str(checkout_root.parent),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.skills_dir" in str(exc_info.value)
+    assert "contains this running ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_skills_dir_checks_are_skipped_when_disabled(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__SKILLS_DIR", str(tmp_cwd / "missing"))
+
+    assert load_settings().opencode.skills_dir == tmp_cwd / "missing"
+
+
+def test_opencode_valid_skills_dir_outside_workspace_and_checkout_loads(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "skills").mkdir()
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__SKILLS_DIR=str(tmp_cwd / "skills")
+    )
+
+    assert load_settings().opencode.skills_dir == tmp_cwd / "skills"
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+def test_opencode_agents_md_path_unset_or_empty_means_none(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    _enable_opencode(tmp_cwd, monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("ANSINA_OPENCODE__AGENTS_MD_PATH", raw)
+
+    assert load_settings().opencode.agents_md_path is None
+
+
+def test_opencode_agents_md_path_expands_user_home_and_resolves(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_cwd / "home"
+    home.mkdir()
+    (home / "rules.md").write_text("rules", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    _enable_opencode(tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH="~/rules.md")
+
+    assert load_settings().opencode.agents_md_path == (home / "rules.md").resolve()
+
+
+def test_opencode_agents_md_path_accepts_a_path_object(tmp_cwd: Path) -> None:
+    (tmp_cwd / "rules.md").write_text("rules", encoding="utf-8")
+
+    settings = OpencodeSettings(agents_md_path=tmp_cwd / "rules.md")
+
+    assert settings.agents_md_path == (tmp_cwd / "rules.md").resolve()
+
+
+def test_opencode_agents_md_path_rejects_a_non_path_value() -> None:
+    with pytest.raises(ValueError, match="must be a path"):
+        OpencodeSettings(agents_md_path=5)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_opencode_agents_md_path_that_is_not_a_file_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    path = tmp_cwd / "rules"
+    if kind == "directory":
+        path.mkdir()
+    _enable_opencode(tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH=str(path))
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.agents_md_path" in str(exc_info.value)
+    assert "is not a file" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_inside_the_workspace_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "workspace").mkdir()
+    (tmp_cwd / "workspace" / "AGENTS.md").write_text("rules", encoding="utf-8")
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__AGENTS_MD_PATH=str(tmp_cwd / "workspace" / "AGENTS.md"),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.agents_md_path" in str(exc_info.value)
+    assert "is inside opencode.workspace_dir" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_inside_an_ansina_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_cwd / "fake-ansina"
+    fake_checkout.mkdir()
+    (fake_checkout / "pyproject.toml").write_text(
+        '[project]\nname = "ansina"\n', encoding="utf-8"
+    )
+    (fake_checkout / "AGENTS.md").write_text("ansina's own", encoding="utf-8")
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__AGENTS_MD_PATH=str(fake_checkout / "AGENTS.md"),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.agents_md_path" in str(exc_info.value)
+    assert "is, or is inside, an ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_symlinked_into_the_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_cwd / "fake-ansina"
+    fake_checkout.mkdir()
+    (fake_checkout / "pyproject.toml").write_text(
+        '[project]\nname = "ansina"\n', encoding="utf-8"
+    )
+    (fake_checkout / "AGENTS.md").write_text("ansina's own", encoding="utf-8")
+    link = tmp_cwd / "innocent.md"
+    link.symlink_to(fake_checkout / "AGENTS.md")
+    _enable_opencode(tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH=str(link))
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "is, or is inside, an ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_checks_are_skipped_when_disabled(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENTS_MD_PATH", str(tmp_cwd / "missing"))
+
+    assert load_settings().opencode.agents_md_path == tmp_cwd / "missing"
+
+
+def test_opencode_valid_agents_md_path_outside_workspace_and_checkout_loads(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "rules.md").write_text("rules", encoding="utf-8")
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH=str(tmp_cwd / "rules.md")
+    )
+
+    assert load_settings().opencode.agents_md_path == tmp_cwd / "rules.md"
+
+
 def test_opencode_enabled_without_telemetry_rejected(
     clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1826,3 +2185,279 @@ def test_opencode_settings_disabled_accepts_direct_construction() -> None:
 
     assert settings.enabled is False
     assert isinstance(settings.permission, OpencodePermissionSettings)
+
+
+def test_opencode_runner_setting_is_gone_and_refused() -> None:
+    """The CLI runner was removed (issue #107), so a leftover `runner = ...` is an
+    unknown key: a loud startup error rather than a silently ignored setting.
+    """
+    with pytest.raises(ValidationError, match="runner"):
+        OpencodeSettings(runner="http")  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("port", [0, 80, 1023, 65536])
+def test_opencode_server_port_out_of_range_rejected(port: int) -> None:
+    with pytest.raises(ValidationError):
+        OpencodeSettings(server_port=port)
+
+
+def test_opencode_server_startup_timeout_must_be_positive() -> None:
+    with pytest.raises(ValidationError):
+        OpencodeSettings(server_startup_timeout_seconds=0)
+
+
+def test_opencode_server_settings_override_via_env(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__SERVER_PORT", "5055")
+    monkeypatch.setenv("ANSINA_OPENCODE__SERVER_STARTUP_TIMEOUT_SECONDS", "12.5")
+
+    settings = load_settings()
+
+    assert settings.opencode.server_port == 5055
+    assert settings.opencode.server_startup_timeout_seconds == 12.5
+
+
+# --- [opencode.mcp.<name>] / issue #92 ---------------------------------------------
+
+
+def _opencode_with_mcp(mcp: dict[str, Any]) -> OpencodeSettings:
+    """Raw-dict entry point, so tests can pass malformed servers."""
+    return OpencodeSettings.model_validate({"mcp": mcp})
+
+
+def test_opencode_mcp_defaults_to_none() -> None:
+    assert OpencodeSettings().mcp == {}
+
+
+def test_opencode_mcp_loads_from_toml(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "ansina.toml").write_text(
+        "[opencode.mcp.multica]\n"
+        'type = "local"\n'
+        'command = ["multica-mcp", "--stdio"]\n'
+        'environment = { MULTICA_TOKEN = "{env:MULTICA_TOKEN}", LOG_LEVEL = "info" }\n'
+        "[opencode.mcp.gh]\n"
+        'type = "remote"\n'
+        'url = "https://mcp.example.test/sse"\n'
+        "enabled = false\n"
+    )
+
+    mcp = load_settings().opencode.mcp
+
+    assert mcp["multica"].command == ("multica-mcp", "--stdio")
+    assert mcp["multica"].enabled is True
+    assert mcp["multica"].environment["MULTICA_TOKEN"] == "{env:MULTICA_TOKEN}"
+    assert mcp["gh"].url == "https://mcp.example.test/sse"
+    assert mcp["gh"].enabled is False
+
+
+@pytest.mark.parametrize("name", ["*", "a*", "a b", "a.b", "-a", "a?", "", "a/b"])
+def test_opencode_mcp_rejects_a_name_that_could_widen_the_allow_glob(
+    name: str,
+) -> None:
+    with pytest.raises(ValueError, match="server names must match"):
+        _opencode_with_mcp({name: {"type": "remote", "url": "https://x.test/"}})
+
+
+@pytest.mark.parametrize("name", ["multica", "gh-2", "Multica_Board", "9lives"])
+def test_opencode_mcp_accepts_a_plain_name(name: str) -> None:
+    settings = _opencode_with_mcp({name: {"type": "remote", "url": "https://x.test/"}})
+
+    assert name in settings.mcp
+
+
+@pytest.mark.parametrize(
+    ("server", "message"),
+    [
+        ({"type": "stdio"}, "local"),
+        ({"type": "local"}, "non-empty command"),
+        ({"type": "local", "command": ["  "]}, "non-empty command"),
+        ({"type": "local", "command": ["x"], "url": "https://x.test/"}, "no url"),
+        ({"type": "remote"}, "http:// or https://"),
+        ({"type": "remote", "url": "ftp://x.test/"}, "http:// or https://"),
+        (
+            {"type": "remote", "url": "https://x.test/", "command": ["x"]},
+            "no command",
+        ),
+        (
+            {"type": "remote", "url": "https://x.test/", "environment": {"A": "b"}},
+            "no environment",
+        ),
+        ({"type": "local", "command": ["x"], "extra": 1}, "extra"),
+    ],
+)
+def test_opencode_mcp_rejects_a_malformed_server(
+    server: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _opencode_with_mcp({"s": server})
+
+
+@pytest.mark.parametrize(
+    ("server", "message"),
+    [
+        (
+            {"type": "local", "command": ["x"], "environment": {"MY_TOKEN": "abc"}},
+            "secret-shaped name",
+        ),
+        (
+            {"type": "local", "command": ["x"], "environment": {"A_API_KEY": "abc"}},
+            "secret-shaped name",
+        ),
+        (
+            {
+                "type": "local",
+                "command": ["x"],
+                "environment": {"NOTE": "ghp_" + "a1B2c3D4e5F6g7H8i9"},
+            },
+            "environment.NOTE looks like a credential",
+        ),
+        (
+            {"type": "local", "command": ["x", "--token=abc123def456"]},
+            r"command\[1\] looks like a credential",
+        ),
+        (
+            {"type": "remote", "url": "https://x.test/sse?api_key=abc123def456"},
+            "url looks like a credential",
+        ),
+        (
+            {"type": "remote", "url": "https://user:pw@x.test/sse"},
+            "must not carry credentials",
+        ),
+    ],
+)
+def test_opencode_mcp_rejects_a_secret_shaped_value(
+    server: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _opencode_with_mcp({"s": server})
+
+
+def test_opencode_mcp_accepts_an_env_template_for_a_secret_shaped_name() -> None:
+    settings = _opencode_with_mcp(
+        {
+            "s": {
+                "type": "local",
+                "command": ["x"],
+                "environment": {"GH_TOKEN": "{env:GITHUB_TOKEN}"},
+            }
+        }
+    )
+
+    assert settings.mcp["s"].environment["GH_TOKEN"] == "{env:GITHUB_TOKEN}"
+
+
+def test_opencode_mcp_secret_in_toml_is_a_startup_error(
+    clean_env: None, tmp_cwd: Path
+) -> None:
+    (tmp_cwd / "ansina.toml").write_text(
+        "[opencode.mcp.s]\n"
+        'type = "local"\n'
+        'command = ["x"]\n'
+        'environment = { GITHUB_TOKEN = "literal-value" }\n'
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.mcp.s" in str(exc_info.value)
+    assert "GITHUB_TOKEN" in str(exc_info.value)
+    assert "literal-value" not in str(exc_info.value)
+    assert "got '***'" in str(exc_info.value)
+
+
+_REMOTE_URL = "https://mcp.example.test/sse"
+
+
+def test_opencode_mcp_remote_accepts_headers_built_from_templates() -> None:
+    settings = _opencode_with_mcp(
+        {
+            "s": {
+                "type": "remote",
+                "url": _REMOTE_URL,
+                "headers": {
+                    "Authorization": "Bearer {env:MULTICA_TOKEN}",
+                    "X-Api-Key": "{env:OTHER_KEY}",
+                    "X-Team": "ops",
+                },
+            }
+        }
+    )
+
+    assert settings.mcp["s"].headers["X-Team"] == "ops"
+
+
+def test_opencode_mcp_local_takes_no_headers() -> None:
+    with pytest.raises(ValueError, match="no headers"):
+        _opencode_with_mcp(
+            {"s": {"type": "local", "command": ["x"], "headers": {"X-A": "b"}}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("headers", "message"),
+    [
+        ({"Authorization": "Bearer abc123def456ghi"}, "secret-shaped name"),
+        ({"X-Api-Key": "abc"}, "secret-shaped name"),
+        ({"Cookie": "a=b"}, "secret-shaped name"),
+        ({"X-Note": "ghp_" + "a1B2c3D4e5F6g7H8i9"}, "looks like a credential"),
+        (
+            {"Authorization": "ghp_" + "a1B2c3D4e5F6g7H8i9 {env:T}"},
+            "looks like a credential",
+        ),
+        ({"Authorization": "Bearer {env:ANSINA_SECURITY__API_TOKEN}"}, "ANSINA_"),
+        ({"Authorization": "Bearer {env:ansina_x}"}, "ANSINA_"),
+    ],
+)
+def test_opencode_mcp_rejects_an_unsafe_header(
+    headers: dict[str, str], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _opencode_with_mcp(
+            {"s": {"type": "remote", "url": _REMOTE_URL, "headers": headers}}
+        )
+
+
+def test_opencode_mcp_rejects_an_ansina_variable_in_environment() -> None:
+    with pytest.raises(ValueError, match="ANSINA_"):
+        _opencode_with_mcp(
+            {
+                "s": {
+                    "type": "local",
+                    "command": ["x"],
+                    "environment": {"K": "{env:ANSINA_BRAIN__API_KEY}"},
+                }
+            }
+        )
+
+
+def test_opencode_mcp_secret_env_names_come_from_enabled_servers() -> None:
+    settings = _opencode_with_mcp(
+        {
+            "a": {
+                "type": "remote",
+                "url": _REMOTE_URL,
+                "headers": {"Authorization": "Bearer {env:B_TOKEN}"},
+            },
+            "b": {
+                "type": "local",
+                "command": ["x"],
+                "environment": {"K": "{env:A_TOKEN}", "L": "{env:B_TOKEN}", "M": "lit"},
+            },
+            "off": {
+                "type": "remote",
+                "url": _REMOTE_URL,
+                "enabled": False,
+                "headers": {"Authorization": "Bearer {env:C_TOKEN}"},
+            },
+        }
+    )
+
+    assert settings.mcp_secret_env_names == ("A_TOKEN", "B_TOKEN")
+    assert settings.mcp["off"].env_references == frozenset({"C_TOKEN"})
+
+
+def test_opencode_mcp_default_has_no_secret_env_names() -> None:
+    assert OpencodeSettings().mcp_secret_env_names == ()

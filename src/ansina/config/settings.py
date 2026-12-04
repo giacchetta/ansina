@@ -42,6 +42,7 @@ from pydantic_settings import (
 from pydantic_settings.exceptions import SettingsError
 
 from ansina.errors import ConfigurationError
+from ansina.logging.redaction import redact
 
 _ENV_PREFIX = "ANSINA_"
 _DEFAULT_CONFIG_FILE = Path("ansina.toml")
@@ -910,6 +911,44 @@ def _repo_root_named(start: Path, name: str) -> Path | None:
     return None
 
 
+def running_checkout_root() -> Path | None:
+    """The ansina checkout this running code lives in (the deploy location for the
+    service), or `None` when it is not run from one (e.g. an installed wheel). Walks
+    up from this very file, deliberately not `Path.cwd()`.
+    """
+    return _repo_root_named(Path(__file__).resolve(), _ANSINA_PROJECT_NAME)
+
+
+def _ansina_checkout_conflicts(field: str, directory: Path) -> list[str]:
+    """Problems (empty when none) with `directory` overlapping an ansina checkout,
+    in either direction, for the `[opencode]` directory settings that are handed to
+    the OpenCode child (`workspace_dir`, `skills_dir`) and must never expose
+    Ansina's own source to it.
+
+    Two independent, bounded probes, never an unbounded subtree scan: (1) does
+    `directory` itself sit at or inside a directory that is an ansina checkout
+    (walking *up* from it)? (2) does this running code's own checkout (walking up
+    from this very file — deliberately not `Path.cwd()`, which a test's own
+    `monkeypatch.chdir` would otherwise make this check silently miss, and which a
+    real deployment's own working directory need not be the checkout at all) sit
+    inside `directory`?
+    """
+    problems: list[str] = []
+    if _repo_root_named(directory, _ANSINA_PROJECT_NAME) is not None:
+        problems.append(
+            f"{field}: {directory} is, or is inside, an ansina checkout — point "
+            "it at a directory with no ansina source in it or above it"
+        )
+    this_repo_root = running_checkout_root()
+    if this_repo_root is not None and this_repo_root.is_relative_to(directory):
+        problems.append(
+            f"{field}: {directory} contains this running ansina checkout "
+            f"({this_repo_root}) — point it at a directory with no ansina source "
+            "in it or above it"
+        )
+    return problems
+
+
 class OpencodePermissionSettings(BaseModel):
     """`[opencode.permission]` — the deny-by-default permission block
     `ansina.opencode.config` renders into OpencodeConfig's own `opencode.json`,
@@ -917,10 +956,11 @@ class OpencodePermissionSettings(BaseModel):
 
     Ansina's own typed vocabulary, not OpenCode's: `edit`/`bash` are
     `"deny"`/`"allow"`/one Ansina-defined confinement mode (`"workspace"`,
-    `"allowlist"`) rather than OpenCode's raw glob-map shape — `opencode.config`
-    is what translates this into OpenCode's own `{"*": ..., "<glob>": ...}`
-    object. Every other key is plain `"allow"`/`"deny"`. `"ask"` is
-    unrepresentable by construction anywhere in this model — a headless
+    `"allowlist"`, `"denylist"`) rather than OpenCode's raw glob-map shape —
+    `opencode.config` is what translates this into OpenCode's own
+    `{"*": ..., "<glob>": ...}` object. Every other key is plain
+    `"allow"`/`"deny"`. `"ask"` is unrepresentable by construction anywhere in
+    this model — a headless
     `--auto` run has nobody to answer a prompt, so an `"ask"` value would hang
     until the timeout rather than fail fast; `additional` (below) is typed the
     same restrictive way for the identical reason.
@@ -931,6 +971,14 @@ class OpencodePermissionSettings(BaseModel):
     — forward-compatible with a new OpenCode permission kind the same way
     `heart.triage`'s `other` event-type fallback is forward-compatible with a
     new OpenCode *event* kind.
+
+    `bash = "denylist"` (issue #95) is the broad-shell mode: everything is allowed
+    except the built-in floor (`ansina.opencode.config.bash_deny_floor`, mandatory
+    and not configurable away) plus any `bash_deny` globs, which only ever **add** to
+    that floor. It is best-effort, not a sandbox: the real boundaries are the OS
+    user without sudo, workspace confinement and OpenCode's `external_directory`
+    check. `bash_allowlist`/`bash_denylist` belong to the `"allowlist"` mode and are
+    ignored here.
     """
 
     model_config = _MODEL_CONFIG
@@ -938,7 +986,7 @@ class OpencodePermissionSettings(BaseModel):
     default: Literal["allow", "deny"] = "deny"
     read: Literal["allow", "deny"] = "allow"
     edit: Literal["deny", "allow", "workspace"] = "workspace"
-    bash: Literal["deny", "allow", "allowlist"] = "allowlist"
+    bash: Literal["deny", "allow", "allowlist", "denylist"] = "allowlist"
     bash_allowlist: tuple[str, ...] = (
         "git status*",
         "git diff*",
@@ -955,10 +1003,27 @@ class OpencodePermissionSettings(BaseModel):
         "ssh *",
         "git push*",
     )
+    bash_deny: tuple[str, ...] = ()
     webfetch: Literal["allow", "deny"] = "deny"
     websearch: Literal["allow", "deny"] = "deny"
     external_directory: Literal["allow", "deny"] = "deny"
     additional: Mapping[str, Literal["allow", "deny"]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _denylist_floor_cannot_be_overridden(self) -> OpencodePermissionSettings:
+        """`additional` is emitted last and replaces a same-named key, so naming
+        `bash` (or OpenCode v2's `shell` spelling of it) there would swap the whole
+        denylist, floor included, for a plain value.
+        """
+        if self.bash == "denylist":
+            clashes = sorted({"bash", "shell"} & set(self.additional))
+            if clashes:
+                raise ValueError(
+                    f"additional may not name {', '.join(clashes)} when bash = "
+                    '"denylist": it would replace the mandatory deny floor — add '
+                    "globs to bash_deny instead"
+                )
+        return self
 
 
 # Refused in `inherit_env_names` below — Ansina's own settings-env namespace,
@@ -985,6 +1050,144 @@ def _looks_unsafe_to_inherit(name: str) -> bool:
     return any(pattern.search(name) for pattern in _INHERIT_ENV_SECRET_SHAPED_PATTERNS)
 
 
+# `[opencode.mcp.<name>]` — the name becomes the prefix of every tool the server
+# offers (`<name>_<tool>`), and the renderer's allow rule is the glob `<name>_*`,
+# so it is restricted to the characters OpenCode leaves alone when it builds a tool
+# name. That also keeps a glob metacharacter (`*`, `?`, `[`) out of the rule: a name
+# of `*` must never become "allow every tool".
+_MCP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# OpenCode's own `{env:VARNAME}` template: the rendered config names the variable,
+# the value stays in the child's environment.
+_MCP_ENV_REF = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+# A header whose name suggests it carries a credential (`Authorization`,
+# `X-Api-Key`, `Cookie`, ...): its value must come from a template.
+_SECRET_HEADER_NAME = re.compile(
+    r"auth|token|secret|key|cookie|password|credential", re.IGNORECASE
+)
+
+
+def _check_not_secret_shaped(field: str, value: str) -> None:
+    """Refuse a literal that `ansina.logging.redaction` would mask (a vendor token
+    prefix, `token=...`, a bearer value, a registered secret): that shape in a
+    committed-to-disk TOML is a credential, and it would be emitted verbatim into
+    `OPENCODE_CONFIG_CONTENT`.
+    """
+    if redact(value) != value:
+        raise ValueError(
+            f"{field} looks like a credential — secrets never go in the TOML; "
+            "pass it through an environment variable instead"
+        )
+
+
+def _check_mcp_value(field: str, value: str, *, secret_name: bool) -> None:
+    """One `environment`/`headers` value. A value carrying an `{env:VARNAME}`
+    template is fine (e.g. `Bearer {env:TOKEN}`) provided the text around it is not
+    itself secret-shaped and the variable is not one of Ansina's own (`ANSINA_*`: the
+    agent never receives Ansina's API token, Brain key or S3 keys). A value with no
+    template must not sit under a secret-shaped name, and must not look like one.
+    """
+    references = _MCP_ENV_REF.findall(value)
+    for name in references:
+        if name.upper().startswith(_INHERIT_ENV_FORBIDDEN_PREFIX):
+            raise ValueError(
+                f"{field} references {name}: an {_INHERIT_ENV_FORBIDDEN_PREFIX}* "
+                "variable is Ansina's own and is never handed to OpenCode"
+            )
+    if references:
+        _check_not_secret_shaped(field, _MCP_ENV_REF.sub("", value))
+        return
+    if secret_name:
+        raise ValueError(
+            f"{field} is a secret-shaped name with a literal value — use the "
+            "{env:VARNAME} template so the value stays out of the TOML"
+        )
+    _check_not_secret_shaped(field, value)
+
+
+class OpencodeMcpServerSettings(BaseModel):
+    """`[opencode.mcp.<name>]` — one MCP server handed to OpenCode, mirroring
+    OpenCode's own `mcp` config (issue #92). Ansina knows nothing about any server:
+    `ansina.opencode.config.render_opencode_config` emits these verbatim.
+
+    `type = "local"` needs a non-empty `command` argv list (and may carry
+    `environment`); `type = "remote"` needs an `http(s)` `url` (and may carry
+    `headers`, e.g. for auth). OpenCode's `environment` is local-only and `headers`
+    remote-only, so the other combination is refused.
+
+    Secrets never go in the TOML. An `environment`/`headers` value carries either
+    OpenCode's `{env:VARNAME}` template (the only way to carry a credential: the
+    rendered config names the variable, never the value; `Bearer {env:TOKEN}` is
+    fine) or is a plain non-secret literal; a secret-shaped name with a literal
+    value, or any secret-shaped literal in `environment`/`headers`/`command`/`url`,
+    is a load error. A template may not name an `ANSINA_*` variable. The referenced
+    names (`OpencodeSettings.mcp_secret_env_names`) are what Ansina copies from its
+    own environment into the child's — a listed server is consent to those, and
+    nothing else is forwarded.
+
+    Configured means allowed: listing a server is the operator's consent to its
+    tools, so the renderer adds the matching allow rule (`<name>_*`) itself — a
+    deliberate softening of deny-by-default for MCP (see `docs/opencode.md`).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: Literal["local", "remote"]
+    command: tuple[str, ...] = ()
+    url: str = ""
+    enabled: bool = True
+    environment: Mapping[str, str] = Field(default_factory=dict)
+    headers: Mapping[str, str] = Field(default_factory=dict)
+
+    @property
+    def env_references(self) -> frozenset[str]:
+        """Every variable name an `environment`/`headers` template refers to."""
+        return frozenset(
+            name
+            for value in (*self.environment.values(), *self.headers.values())
+            for name in _MCP_ENV_REF.findall(value)
+        )
+
+    @model_validator(mode="after")
+    def _validate_shape(self) -> OpencodeMcpServerSettings:
+        if self.type == "local":
+            if not self.command or not all(part.strip() for part in self.command):
+                raise ValueError(
+                    "type = 'local' needs a non-empty command (an argv list of "
+                    "non-empty strings)"
+                )
+            if self.url:
+                raise ValueError("type = 'local' takes no url")
+            if self.headers:
+                raise ValueError("type = 'local' takes no headers")
+        else:
+            if not self.url.startswith(("http://", "https://")):
+                raise ValueError("type = 'remote' needs an http:// or https:// url")
+            if self.command:
+                raise ValueError("type = 'remote' takes no command")
+            if self.environment:
+                raise ValueError("type = 'remote' takes no environment")
+        return self
+
+    @model_validator(mode="after")
+    def _refuse_secret_shaped_values(self) -> OpencodeMcpServerSettings:
+        for index, part in enumerate(self.command):
+            _check_not_secret_shaped(f"command[{index}]", part)
+        _check_not_secret_shaped("url", self.url)
+        if "@" in self.url.split("//", 1)[-1].split("/", 1)[0]:
+            raise ValueError("url must not carry credentials (user:pass@host)")
+        for key, value in self.environment.items():
+            _check_mcp_value(
+                f"environment.{key}", value, secret_name=_looks_unsafe_to_inherit(key)
+            )
+        for key, value in self.headers.items():
+            _check_mcp_value(
+                f"headers.{key}",
+                value,
+                secret_name=bool(_SECRET_HEADER_NAME.search(key)),
+            )
+        return self
+
+
 class OpencodeSettings(BaseModel):
     """`[opencode]` — the confined OpenCode workspace/config/env foundation for
     M9's "Hands" executor, consumed by issue #74's `ansina.opencode`.
@@ -993,13 +1196,13 @@ class OpencodeSettings(BaseModel):
     own `preflight`/`ensure_workspace`/`build_opencode_service` create no
     directory, write no file, and log nothing — the same "`None`/no-op when
     off" shape `[heart]`/`[brain]`/`[security.oidc]` already use. Issue #74
-    shipped this confinement foundation with no executor at all; issue #75's
-    `ansina.opencode.runner.OpencodeCliRunner` is the first thing that actually
-    spawns a real `opencode` child to do work, consuming `run_timeout_seconds`/
+    shipped this confinement foundation with no executor at all; the one executor
+    is `ansina.opencode.http_runner.OpencodeHttpRunner` (issue #89; issue #107
+    removed the `opencode run` CLI runner and its `runner` setting), which drives
+    the `opencode serve` Ansina supervises and consumes `run_timeout_seconds`/
     `shutdown_timeout_seconds`/`max_concurrent_runs`/`queue_max_depth`/
-    `max_prompt_chars`/`max_event_bytes`/`max_run_output_bytes`/`model`/`agent`/
-    `auto_approve` below — still wired into no route or tick-loop caller as of
-    that issue (see `ansina/opencode/`'s own module docstrings).
+    `max_prompt_chars`/`max_event_bytes`/`max_run_output_bytes`/`model`/`agent`
+    below.
 
     `workspace_dir` goes through the same `~`-expand-and-`.resolve()`
     `field_validator` as `DatabaseSettings.path`/`TelemetrySettings.spool_dir`,
@@ -1017,7 +1220,9 @@ class OpencodeSettings(BaseModel):
     needed for it here). `inherit_env_names` is validated the opposite
     direction: it refuses an entry that could smuggle a secret into the
     child's environment under cover of this allow-list (see
-    `_looks_unsafe_to_inherit` above).
+    `_looks_unsafe_to_inherit` above). `secret_env_names` is the explicit,
+    separate list for credentials the operator *does* want handed over; it
+    refuses only `ANSINA_*`, and shares no name with `inherit_env_names`.
 
     See `Settings._refuse_unobserved_executor` for the cross-section rule this
     model's own `enabled` flag participates in — `[opencode] enabled = true`
@@ -1052,6 +1257,24 @@ class OpencodeSettings(BaseModel):
     # deny-by-default block for every key our own generated config doesn't
     # explicitly name.
     isolate_home: bool = True
+    # An operator-maintained folder of OpenCode skills, **outside** the workspace
+    # and the ansina checkout (each skill a subfolder holding its `SKILL.md`).
+    # `ansina.opencode.skills.sync_skills` mirrors it verbatim and one-way into
+    # `<workspace_dir>/.opencode/skills/` once per Ansina start, before the
+    # supervised server spawns — the isolated `HOME` above hides the operator's own
+    # `~/.config/opencode`, so this is how a skill reaches a run. Unset or `""`
+    # means none (nothing is synced and nothing in the workspace is touched).
+    skills_dir: Path | None = None
+    # OpenCode's *own* AGENTS.md (separate from Ansina's): an operator-maintained
+    # file **outside** the workspace and the ansina checkout.
+    # `ansina.opencode.agents_md.sync_agents_md` copies it verbatim to
+    # `<workspace_dir>/AGENTS.md` once per Ansina start, before the supervised
+    # server spawns, and logs its hash. Unset or `""` means none.
+    agents_md_path: Path | None = None
+    # Operator-configured MCP servers, `[opencode.mcp.<name>]` (issue #92), emitted
+    # verbatim into OpenCode's own `mcp` config. Each listed server's tools are
+    # allowed automatically (configured = allowed); nothing else is.
+    mcp: Mapping[str, OpencodeMcpServerSettings] = Field(default_factory=dict)
     # The env var name (inside the *child's* environment) that names the
     # provider API key — e.g. "ANTHROPIC_API_KEY". Empty means "no key passed."
     provider_api_key_env: str = ""
@@ -1076,6 +1299,15 @@ class OpencodeSettings(BaseModel):
     # `ansina.dev.vector.build_vector_env`'s `_INHERITED_ENV_NAMES` already
     # uses. See `_looks_unsafe_to_inherit` above for what's refused outright.
     inherit_env_names: tuple[str, ...] = ()
+    # Credentials handed to the OpenCode child on purpose (issue #93), e.g.
+    # `["MULTICA_TOKEN", "GITHUB_TOKEN"]`: each named variable is copied from
+    # Ansina's own environment (the service's `.env`) into the child's, and its
+    # value is registered with `ansina.logging.redaction`. A different list from
+    # `inherit_env_names` on purpose — that one is ordinary configuration and
+    # refuses token-shaped names; this one is the explicit exception. Both refuse
+    # `ANSINA_*` (the agent never gets Ansina's own API token, Brain key or S3
+    # keys) and a name cannot be in both. One shared set for every run.
+    secret_env_names: tuple[str, ...] = ()
     preflight_timeout_seconds: float = Field(default=30.0, gt=0)
     # Issue #75 (`ansina.opencode.runner`) — a run's own wall-clock cap, and the
     # terminate->kill grace window once it's hit. `shutdown_timeout_seconds`
@@ -1086,8 +1318,8 @@ class OpencodeSettings(BaseModel):
     run_timeout_seconds: float = Field(default=900.0, gt=0)
     shutdown_timeout_seconds: float = Field(default=10.0, gt=0)
     # Issue #75 — `asyncio.Semaphore(max_concurrent_runs)` bounds how many
-    # `opencode` children may actually be running at once; `queue_max_depth`
-    # bounds the total number of `OpencodeCliRunner.run()` calls admitted
+    # runs may actually be executing at once; `queue_max_depth`
+    # bounds the total number of `OpencodeHttpRunner.run()` calls admitted
     # (waiting on that semaphore, or already running) before a further call is
     # refused outright (`OpencodeBusyError`) rather than queued unboundedly.
     # `queue_max_depth >= max_concurrent_runs` is enforced below — a backlog
@@ -1114,18 +1346,12 @@ class OpencodeSettings(BaseModel):
     # these per call without changing this section's own configured default.
     model: str = ""
     agent: str = ""
-    # Issue #75 — maps to `opencode run --auto` ("auto-approve permissions
-    # that are not explicitly denied"). Defaults to `True`, not `False` like
-    # every other `[opencode]`/`[dev]`/`[telemetry]` `enabled` flag in this
-    # file: a headless, non-interactive run has nobody to answer a prompt
-    # `--auto` would otherwise leave standing — `ansina.opencode.preflight`'s
-    # own module docstring already reasons as if `--auto` is always passed
-    # ("a headless `--auto` run has nobody to answer a prompt, so even one
-    # surviving `'ask'` ... would hang a real run until its own timeout").
-    # The deny-by-default permission floor and the effective-permission
-    # preflight check are what actually confine the child; `--auto` only
-    # changes whether an already-resolved allow/deny needs a human to confirm
-    # it, which this deployment shape never has.
+    # Kept for the `/opencode/runs` request body and the telemetry/corpus fields
+    # that carry it, but it has no effect: `OpencodeHttpRunner` never answers a
+    # permission request. A headless run has nobody to answer a prompt, so the
+    # deny-by-default permission floor and the server-side effective-permission
+    # check (`ansina.opencode.permission_check`, which refuses any `ask`) are what
+    # actually confine the child.
     auto_approve: bool = True
     permission: OpencodePermissionSettings = Field(
         default_factory=OpencodePermissionSettings
@@ -1144,6 +1370,16 @@ class OpencodeSettings(BaseModel):
     # `GET /opencode/status` while still deliberately not accepting new work
     # from a cold boot.
     intake_paused_on_boot: bool = False
+
+    # The supervised `opencode serve` (`ansina.opencode.server`): a fixed loopback
+    # port — never a random one — so an occupied port (an orphan, a stale
+    # service) is a specific, visible refusal rather than something silently
+    # reused. 4096 is OpenCode's own `serve` default. The server's API must answer
+    # (authenticated `GET /api/info`) within `server_startup_timeout_seconds` or
+    # that attempt counts as failed (the child is stopped and retried with
+    # backoff). Its shutdown grace window is `shutdown_timeout_seconds` above.
+    server_port: int = Field(default=4096, ge=1024, le=65535)
+    server_startup_timeout_seconds: float = Field(default=30.0, gt=0)
 
     @model_validator(mode="after")
     def _validate_run_limits(self) -> OpencodeSettings:
@@ -1184,6 +1420,64 @@ class OpencodeSettings(BaseModel):
         """
         return value.expanduser().resolve()
 
+    @field_validator("skills_dir", mode="before")
+    @classmethod
+    def _resolve_skills_dir(cls, value: object) -> Path | None:
+        """`None`/`""` mean "none" (`Path("")` would otherwise silently become the
+        CWD); anything else gets the `workspace_dir` `~`-expand-and-resolve
+        treatment (`resolve()` follows symlinks, so the overlap checks below judge
+        the real location).
+        """
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str | Path):
+            raise ValueError("opencode.skills_dir must be a path")
+        return Path(value).expanduser().resolve()
+
+    @field_validator("agents_md_path", mode="before")
+    @classmethod
+    def _resolve_agents_md_path(cls, value: object) -> Path | None:
+        """Same shape as `_resolve_skills_dir`: `None`/`""` mean "none", anything
+        else is `~`-expanded and resolved (following symlinks, so the checks below
+        judge the real location of the file).
+        """
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str | Path):
+            raise ValueError("opencode.agents_md_path must be a path")
+        return Path(value).expanduser().resolve()
+
+    @property
+    def mcp_secret_env_names(self) -> tuple[str, ...]:
+        """The environment variables the enabled MCP servers' `{env:...}` templates
+        name, sorted: what `ansina.opencode.env.build_opencode_env` copies from
+        Ansina's own environment into the child's. A disabled server's references
+        are not forwarded (it runs nothing).
+        """
+        return tuple(
+            sorted(
+                {
+                    name
+                    for server in self.mcp.values()
+                    if server.enabled
+                    for name in server.env_references
+                }
+            )
+        )
+
+    @field_validator("mcp")
+    @classmethod
+    def _validate_mcp_names(
+        cls, value: Mapping[str, OpencodeMcpServerSettings]
+    ) -> Mapping[str, OpencodeMcpServerSettings]:
+        rejected = [name for name in value if not _MCP_NAME_PATTERN.match(name)]
+        if rejected:
+            raise ValueError(
+                "opencode.mcp server names must match [A-Za-z0-9][A-Za-z0-9_-]* "
+                f"(the name prefixes the tool names) — rejected: {', '.join(rejected)}"
+            )
+        return value
+
     @field_validator("inherit_env_names")
     @classmethod
     def _validate_inherit_env_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
@@ -1196,6 +1490,36 @@ class OpencodeSettings(BaseModel):
             )
         return value
 
+    @field_validator("secret_env_names")
+    @classmethod
+    def _validate_secret_env_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        rejected = [
+            name
+            for name in value
+            if name.upper().startswith(_INHERIT_ENV_FORBIDDEN_PREFIX)
+        ]
+        if rejected:
+            raise ValueError(
+                "opencode.secret_env_names must not include an ANSINA_-prefixed "
+                "name — Ansina's own credentials are never handed to OpenCode — "
+                f"rejected: {', '.join(rejected)}"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_env_name_lists_are_disjoint(self) -> OpencodeSettings:
+        """`inherit_env_names` (ordinary configuration) and `secret_env_names`
+        (credentials handed over on purpose) mean different things and cannot
+        share a name.
+        """
+        shared = sorted(set(self.inherit_env_names) & set(self.secret_env_names))
+        if shared:
+            raise ValueError(
+                "opencode.inherit_env_names and opencode.secret_env_names must not "
+                f"share a name — listed in both: {', '.join(shared)}"
+            )
+        return self
+
     @model_validator(mode="after")
     def _validate_workspace_outside_ansina_checkout(self) -> OpencodeSettings:
         """`workspace_dir` is handed to a repeatedly-spawned external child with
@@ -1205,43 +1529,69 @@ class OpencodeSettings(BaseModel):
         `enabled`: an unused default must never fail to load just because it
         happens to sit near an unrelated checkout on this machine.
 
-        Two independent, bounded probes, never an unbounded subtree scan: (1)
-        does `workspace_dir` itself sit at or inside a directory that is an
-        ansina checkout (walking *up* from it)? (2) does this running code's
-        own checkout (walking up from this very file — deliberately not
-        `Path.cwd()`, which a test's own `monkeypatch.chdir` would otherwise
-        make this check silently miss, and which a real deployment's own
-        working directory need not be the checkout at all) sit inside
-        `workspace_dir`? Either direction is refused as a `ConfigError`
-        (model-level, no single field `loc` — the
-        `_validate_enabled_requires_schedule` pattern).
+        Either direction of overlap is refused as a `ConfigError` (model-level, no
+        single field `loc` — the `_validate_enabled_requires_schedule` pattern);
+        the probes are `_ansina_checkout_conflicts`.
         """
         if not self.enabled:
             return self
-        workspace = self.workspace_dir
-        if _repo_root_named(workspace, _ANSINA_PROJECT_NAME) is not None:
-            raise ConfigError(
-                _render_report(
-                    [
-                        f"opencode.workspace_dir: {workspace} is, or is inside, "
-                        "an ansina checkout — point it at a directory with no "
-                        "ansina source in it or above it"
-                    ]
-                )
-            )
-        this_repo_root = _repo_root_named(
-            Path(__file__).resolve(), _ANSINA_PROJECT_NAME
+        problems = _ansina_checkout_conflicts(
+            "opencode.workspace_dir", self.workspace_dir
         )
-        if this_repo_root is not None and this_repo_root.is_relative_to(workspace):
-            raise ConfigError(
-                _render_report(
-                    [
-                        f"opencode.workspace_dir: {workspace} contains this "
-                        f"running ansina checkout ({this_repo_root}) — point it "
-                        "at a directory with no ansina source in it or above it"
-                    ]
-                )
+        if problems:
+            raise ConfigError(_render_report(problems))
+        return self
+
+    @model_validator(mode="after")
+    def _validate_skills_dir(self) -> OpencodeSettings:
+        """`skills_dir` is copied into the workspace and so is read by the OpenCode
+        child: it must be a real directory, and must not overlap the workspace (the
+        sync would copy a folder into itself, or delete the source) nor an ansina
+        checkout (it would hand Ansina's own source to the child). Gated on
+        `enabled` and on being set, like the workspace check above.
+        """
+        skills = self.skills_dir
+        if not self.enabled or skills is None:
+            return self
+        problems: list[str] = []
+        if not skills.is_dir():
+            problems.append(f"opencode.skills_dir: {skills} is not a directory")
+        workspace = self.workspace_dir
+        if skills.is_relative_to(workspace) or workspace.is_relative_to(skills):
+            problems.append(
+                f"opencode.skills_dir: {skills} overlaps opencode.workspace_dir "
+                f"({workspace}) — keep the skills source outside the workspace"
             )
+        problems.extend(_ansina_checkout_conflicts("opencode.skills_dir", skills))
+        if problems:
+            raise ConfigError(_render_report(problems))
+        return self
+
+    @model_validator(mode="after")
+    def _validate_agents_md_path(self) -> OpencodeSettings:
+        """`agents_md_path` is copied into the workspace and so is read by the
+        OpenCode child as its rules: it must be a real file, and must not sit inside
+        the workspace (the copy would overwrite its own source, and a file the
+        child's tools can edit is not an operator-owned rule file) nor inside an
+        ansina checkout (OpenCode's rules are never Ansina's own, and the
+        checkout is never reachable by it). Gated on `enabled` and on being set,
+        like the checks above.
+        """
+        path = self.agents_md_path
+        if not self.enabled or path is None:
+            return self
+        problems: list[str] = []
+        if not path.is_file():
+            problems.append(f"opencode.agents_md_path: {path} is not a file")
+        workspace = self.workspace_dir
+        if path.is_relative_to(workspace):
+            problems.append(
+                f"opencode.agents_md_path: {path} is inside opencode.workspace_dir "
+                f"({workspace}) — keep the AGENTS.md source outside the workspace"
+            )
+        problems.extend(_ansina_checkout_conflicts("opencode.agents_md_path", path))
+        if problems:
+            raise ConfigError(_render_report(problems))
         return self
 
 
@@ -1614,13 +1964,20 @@ class Settings(BaseSettings):
         )
 
 
+# `[opencode.mcp.<name>]` is rejected *because* a value may be a secret, and its
+# validation error's `input` is the whole server table — so the report never echoes
+# anything under it (the message names the field, never the value).
+_MCP_LOC_PREFIX = ("opencode", "mcp")
+
+
 def _format_validation_error(
     exc: ValidationError, secret_paths: set[tuple[str, ...]]
 ) -> str:
     problems = []
     for error in exc.errors():
         loc = tuple(str(part) for part in error["loc"])
-        value = "***" if loc in secret_paths else error.get("input")
+        masked = loc in secret_paths or loc[:2] == _MCP_LOC_PREFIX
+        value = "***" if masked else error.get("input")
         problems.append(
             f"{_format_loc(loc)}: {error['msg']} "
             f"(set via {_env_var_name(loc)} or {_toml_location(loc)} in "

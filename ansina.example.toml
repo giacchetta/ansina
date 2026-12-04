@@ -494,11 +494,10 @@ validate_timeout_seconds = 30.0
 # M9's "Hands": OpenCode as a confined, subprocess-driven executor. Issue #74
 # shipped the foundation -- workspace provisioning, generated per-run config,
 # an allow-list child environment, and a logged-skip preflight. Issue #75's
-# OpencodeCliRunner (ansina.opencode.runner) is the first thing that actually
-# spawns a real `opencode` child to do work, consuming every key below from
-# run_timeout_seconds onward -- still wired into no route or tick-loop caller
-# as of that issue (see docs/opencode.md's "Verifying it" for how to drive a
-# real run by hand). false (the default) is a byte-for-byte no-op -- no
+# OpencodeHttpRunner (ansina.opencode.http_runner) is the one executor: it drives
+# the `opencode serve` Ansina supervises over HTTP + SSE, consuming every key below
+# from run_timeout_seconds onward (see docs/opencode.md's "Verifying it" for how to
+# drive a real run by hand). false (the default) is a byte-for-byte no-op -- no
 # directory is created, no file is written, nothing is logged, nothing is
 # spawned.
 #
@@ -547,6 +546,31 @@ workspace_dir = "~/.local/state/ansina/opencode"
 # that one file from the merge chain entirely.
 isolate_home = true
 
+# An operator-maintained folder of OpenCode skills (each skill a subfolder with its
+# SKILL.md), e.g. "~/ansina-skills". Needed because the isolated HOME above hides
+# ~/.config/opencode, so a skill installed there never reaches an Ansina-started
+# run. At Ansina start, before the supervised server spawns, the folder is mirrored
+# verbatim and one-way into <workspace_dir>/.opencode/skills/ (a skill removed here
+# is removed there), so changing a skill means restarting Ansina. A symlink that
+# escapes the folder (or points at a directory) gets that whole skill refused, with
+# a log line. Refused at boot if it is not a directory, or overlaps workspace_dir or
+# an ansina checkout (same walk as workspace_dir). Empty/unset means none: nothing
+# is synced and nothing in the workspace is touched. What a skill's own commands
+# need (a CLI, its token) comes from the child's environment, not from here.
+skills_dir = ""
+
+# OpenCode's OWN AGENTS.md (separate from Ansina's own, which stays human-only):
+# an operator-maintained file, e.g. "~/ansina-opencode-agents.md", that lets the
+# agent branch/commit/push/open PRs on the repos it works on while never
+# reaching Ansina's repo. At Ansina start, before the supervised server spawns, it
+# is copied verbatim to <workspace_dir>/AGENTS.md (OpenCode loads it as project
+# rules) and its SHA-256 is logged, so editing it means restarting Ansina.
+# Refused at boot if it is not a file, is inside workspace_dir, or is inside an
+# ansina checkout. Empty/unset means none: nothing is written. Per-repo AGENTS.md
+# files inside the clones stay the agent's own business. A generic starting point:
+# docs/opencode-agents.example.md.
+agents_md_path = ""
+
 # The env var name (inside the CHILD's own environment, not this file) that
 # carries the provider API key -- e.g. "ANTHROPIC_API_KEY". Empty (the
 # default) means no key is passed at all.
@@ -576,14 +600,26 @@ provider_base_url = ""
 # legitimate-looking name.
 inherit_env_names = []
 
+# Credentials handed to the OpenCode child on purpose, by variable *name*
+# (e.g. ["MULTICA_TOKEN", "GITHUB_TOKEN"]); the values stay in the service's
+# `.env`, never here. Each named variable is copied from Ansina's own
+# environment into the child's and registered for log/telemetry redaction; a
+# name that is not set is logged by name and the run proceeds without it. One
+# shared set for every run, read once at startup (a change needs a restart).
+# Refused at boot if any entry is ANSINA_-prefixed (the agent never receives
+# Ansina's own API token, Brain key or S3 keys) or also appears in
+# inherit_env_names. Scope a GitHub token to the repos OpenCode works on and
+# keep it away from the ansina repo.
+secret_env_names = []
+
 # Bounds every real call out to the `opencode` binary this section's own
 # preflight makes (--version, debug config) -- never touches the network
 # itself.
 preflight_timeout_seconds = 30.0
 
-# The rest of this section (issue #75) is read by OpencodeCliRunner itself,
-# not by preflight() -- each one bounds a different resource a repeatedly-
-# spawned, request-triggered child could otherwise exhaust.
+# The rest of this section (issue #75) is read by the runner itself, not by
+# preflight() -- each one bounds a different resource a repeated, request-
+# triggered run could otherwise exhaust.
 
 # A run's own wall-clock cap, and the terminate->kill grace window once it's
 # hit -- shutdown_timeout_seconds mirrors [dev] shutdown_timeout_seconds's own
@@ -592,8 +628,8 @@ preflight_timeout_seconds = 30.0
 run_timeout_seconds = 900.0
 shutdown_timeout_seconds = 10.0
 
-# How many `opencode` children may actually be running at once
-# (max_concurrent_runs), and how many OpencodeCliRunner.run() calls may be
+# How many runs may actually be executing at once
+# (max_concurrent_runs), and how many OpencodeHttpRunner.run() calls may be
 # admitted in total -- waiting on that concurrency limit, or already running
 # -- before a further call is refused outright with OpencodeBusyError rather
 # than queued unboundedly (queue_max_depth). Must have queue_max_depth >=
@@ -618,14 +654,11 @@ max_run_output_bytes = 10485760
 model = ""
 agent = ""
 
-# Maps to `opencode run --auto` ("auto-approve permissions that are not
-# explicitly denied"). true (the default) -- not false, unlike every other
-# `[section] enabled`-shaped flag in this file -- because a headless,
-# non-interactive run has nobody to answer a prompt --auto would otherwise
-# leave standing. The deny-by-default permission floor below and the
-# effective-permission preflight check are what actually confine the child;
-# --auto only changes whether an already-resolved allow/deny needs a human to
-# confirm it, which this deployment shape never has.
+# Kept for the /opencode/runs request body and the telemetry fields that carry it,
+# but it has no effect: OpencodeHttpRunner never answers a permission request. A
+# headless run has nobody to answer a prompt, so the deny-by-default permission
+# floor below and the server-side effective-permission check (which refuses any
+# `ask`) are what actually confine the child.
 auto_approve = true
 
 # Issue #77 -- `opencode_runs`' own bounded retention, the same two-cutoff
@@ -642,6 +675,56 @@ run_retention_days = 14
 # GET /opencode/status while still deliberately not accepting new work from
 # a cold boot.
 intake_paused_on_boot = false
+
+# Ansina supervises its own `opencode serve` (loopback only, 127.0.0.1 -- the
+# hostname is deliberately not configurable). It is started with the daemon,
+# restarted if it dies, and stopped (terminate, then kill) when the daemon stops,
+# so restarting Ansina after changing any setting (e.g. [opencode.permission]) is
+# what makes the server's effective config change. /readyz reports it as
+# `opencode_server`. A fixed port, not a random one: if something already holds
+# it (an orphaned opencode server, another process) Ansina REFUSES to start the
+# server -- it is logged and /readyz stays not-ready -- rather than reuse it, since
+# a reused process would serve stale config. 4096 is OpenCode's own `serve`
+# default; allowed range 1024-65535.
+server_port = 4096
+
+# How long a freshly spawned server has to answer an authenticated
+# GET /api/info on server_port before that attempt is counted as failed (the child is stopped and
+# retried with backoff). Its shutdown grace window is shutdown_timeout_seconds.
+server_startup_timeout_seconds = 30.0
+
+# MCP servers handed to OpenCode, one [opencode.mcp.<name>] table each, mirroring
+# OpenCode's own `mcp` config and emitted verbatim into the generated config
+# (Ansina knows nothing about any server). The name may use letters, digits, "_"
+# and "-" only: it prefixes the server's tool names (<name>_<tool>).
+#   type    "local" (needs `command`, an argv list; may set `environment`) or
+#           "remote" (needs an http(s) `url`; may set `headers`, e.g. for auth).
+#   enabled true by default; false keeps the entry but offers no tools.
+# SECRETS NEVER GO HERE: put the value in the service's `.env` (e.g.
+# MULTICA_TOKEN=...) and reference it with OpenCode's {env:VARNAME} template, alone
+# or inside a value ("Bearer {env:MULTICA_TOKEN}"). The generated config names the
+# variable, never the value, and Ansina copies exactly the variables named here
+# from its own environment into the OpenCode child (a variable that is not set is
+# logged by name and that server runs without it). A secret-shaped literal, a
+# literal under a name like *_TOKEN/Authorization, or a template naming an
+# ANSINA_* variable is a startup error.
+# CONFIGURED = ALLOWED: listing an enabled server is consent to its tools, so
+# "<name>_*" = "allow" is added to the permission block for you, plus a single
+# "execute" = "allow" (OpenCode v2 reaches MCP tools through its Code Mode `execute`
+# tool; without it the model is never offered them). Deny one tool of a server with
+# [opencode.permission] additional = { "<name>_<tool>" = "deny" }; `execute` = "deny"
+# there switches MCP off.
+# Changing this needs an Ansina restart.
+#
+# [opencode.mcp.multica]
+# type = "remote"
+# url = "https://multica.example.com/mcp"
+# headers = { Authorization = "Bearer {env:MULTICA_TOKEN}" }
+#
+# [opencode.mcp.local-tool]
+# type = "local"
+# command = ["some-mcp", "--stdio"]
+# environment = { SOME_TOKEN = "{env:SOME_TOKEN}" }
 
 [opencode.permission]
 # The deny-by-default permission block rendered into the generated
@@ -663,14 +746,24 @@ read = "allow"
 # edits to inside workspace_dir above and nowhere else.
 edit = "workspace"
 
-# Running shell commands -- deny|allow|allowlist. "allowlist" (the default)
+# Running shell commands -- deny|allow|allowlist|denylist. "allowlist" (the default)
 # renders the deny floor, then every bash_allowlist glob below, then every
 # bash_denylist glob LAST -- OpenCode's own documented bash/edit glob-map
 # precedence is "last matching rule wins," so a denylist glob always beats an
 # overlapping allowlist one, never the reverse.
+#
+# "denylist" is the broad-shell mode for real work: everything is allowed except a
+# built-in floor (sudo/su/doas, launchctl/systemctl, rm -rf / and ~, chmod -R,
+# chown, curl|sh pipes, ssh/scp, and any command naming this ansina checkout) that
+# cannot be configured away. bash_deny only ADDS globs to that floor; bash_allowlist
+# and bash_denylist are ignored in this mode. `git push` stays allowed (the token's
+# scope is the boundary). Best-effort only -- the real boundaries are an OS user
+# without sudo, workspace confinement and the external_directory check below.
 bash = "allowlist"
 bash_allowlist = ["git status*", "git diff*", "git log*", "ls*", "cat*", "rg*"]
 bash_denylist = ["rm *", "sudo *", "curl *", "wget *", "ssh *", "git push*"]
+# bash = "denylist"
+# bash_deny = ["npm publish*"]
 
 # Fetching/searching the web, and reaching outside workspace_dir -- each
 # allow|deny.

@@ -94,8 +94,8 @@ _FILE_PREFIX = "opencode"
 # examples — a tool call's `tool`/`command`/`path`, a permission denial's
 # `permission`/`pattern`/`decision`, a usage report's `prompt_tokens`/
 # `completion_tokens`/`cost`). This is deliberately *not* a classification
-# decision keyed off `RunEvent.type` (which is always `RunEventType.OTHER`
-# today, per `ansina.opencode.events`' own intentionally-empty lookup table) —
+# decision keyed off `RunEvent.type` (the `ansina.opencode.events` table is
+# the one place that classifies; the line carries `raw_type`, not `type`) —
 # just a flat, no-policy field passthrough. `payload` itself is always kept
 # too, so nothing is ever lost because a key wasn't on this list yet.
 _KNOWN_EVENT_FIELDS: tuple[str, ...] = (
@@ -253,7 +253,7 @@ class OpencodeTelemetryWriter:
         self, run_id: str, session_id: str | None, *, duration_seconds: float
     ) -> None:
         """`event: "cancelled"` — the one outcome `RunOutcome` cannot itself
-        represent: `ansina.opencode.runner.OpencodeCliRunner.run()` lets
+        represent: `ansina.opencode.http_runner.OpencodeHttpRunner.run()` lets
         `asyncio.CancelledError` propagate rather than resolving it into a
         `RunOutcome` (see that module's own docstring), so a future caller
         that catches the cancellation reports it here explicitly. Terminal.

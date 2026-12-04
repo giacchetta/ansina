@@ -35,6 +35,22 @@ STARTUP_TIMEOUT_SECONDS=30
 rm -rf "$SCRATCH"
 mkdir -p "$SCRATCH"
 
+# Secrets (e.g. ANSINA_OPENCODE__PROVIDER_API_KEY, which OpenCode's own model needs)
+# are env-only and live in `.env`, which the daemon never reads itself: the launchd
+# service sources it first (`set -a; . ./.env; set +a`), so do the same here, or a real
+# run is rejected by the model provider with "No api key passed in". Sourced BEFORE the
+# smoke settings below, so those still win. Only whether the file exists is reported,
+# never its contents.
+if [ -f .env ]; then
+    echo "Sourcing .env (secrets only; the smoke settings below override it) ..." >&2
+    set -a
+    # shellcheck disable=SC1091
+    . ./.env
+    set +a
+else
+    echo "No .env here: provider/API keys must already be in the environment." >&2
+fi
+
 export ANSINA_SECURITY__ENABLED=false
 export ANSINA_SERVER__HOST=127.0.0.1
 export ANSINA_SERVER__PORT="$PORT"
@@ -75,6 +91,24 @@ echo "Stopping the daemon ..." >&2
 kill "$daemon_pid" 2>/dev/null || true
 wait "$daemon_pid" 2>/dev/null || true
 trap - EXIT
+
+# Issue #107: "no unmanaged opencode process" is the outcome, so prove it. After a
+# clean daemon stop there must be no `opencode serve` left (neither ours nor OpenCode's
+# own auto-started `--service`) and nothing listening on our server port or on the
+# managed service's fixed port.
+server_port="${ANSINA_OPENCODE__SERVER_PORT:-4096}"
+leftover="$(ps -eo pid=,args= | grep -E "opencode serve (--service|.*--port $server_port)" | grep -v grep || true)"
+if [ -n "$leftover" ]; then
+    echo "FAIL: opencode serve process(es) left behind after the daemon stopped:" >&2
+    echo "$leftover" >&2
+    exit_code=1
+fi
+for port in "$server_port" 49374; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        echo "FAIL: something is still listening on 127.0.0.1:$port after the daemon stopped" >&2
+        exit_code=1
+    fi
+done
 
 echo "--- run.log tail ---" >&2
 tail -n 60 "$SCRATCH/run.log" >&2

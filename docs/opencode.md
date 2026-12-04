@@ -1,22 +1,22 @@
 # OpenCode: the confined "Hands" foundation
 
-`[opencode] enabled = true` is M9's starting point — Ansina hosting
-[OpenCode](https://opencode.ai) (`anomalyco/opencode`) as an external, subprocess-
-driven, workspace-confined executor rather than building one. Issue #74 shipped the
-foundation: workspace provisioning, generated per-run config, an allow-list child
-environment, and a logged-skip preflight — with no spawn at all beyond `preflight()`'s
-own two readiness checks (`--version`, `debug config`). Issue #75's
-`ansina.opencode.runner.OpencodeCliRunner` is the first thing that actually spawns a
-real `opencode` child to do work: a one-shot `opencode run --format json ...`
-subprocess per call — confined to the workspace via `cwd`, since `opencode run` has
-no directory flag at all (issue #81) — streaming its line-delimited JSON events into a
-callback as they arrive, enforcing a wall-clock timeout (terminate→kill) and a
-concurrency/backlog bound, and never raising once that spawn has been attempted —
-every failure (a bad spawn, a non-zero exit, a timeout, an output-size cap) resolves
-into a typed `RunOutcome` instead. `build_opencode_service(settings)` is the one
-factory: `None` on a failed preflight (unchanged from #74), a real, ready-to-call
-`OpencodeCliRunner` on a clean pass. **Still wired into no route or tick-loop caller**
-as of #75 — see "Verifying it" below for how to drive a real run by hand.
+`[opencode] enabled = true` — Ansina hosting [OpenCode](https://opencode.ai)
+(`anomalyco/opencode`) as an external, workspace-confined executor rather than building
+one. The foundation is workspace provisioning, generated per-run config, an allow-list
+child environment and a logged-skip preflight. Runs are executed by
+`ansina.opencode.http_runner.OpencodeHttpRunner`, which drives the one `opencode serve`
+Ansina supervises (see "The supervised `opencode serve`" below): never raising once a
+run is under way, enforcing a wall-clock timeout and a concurrency/backlog bound, and
+resolving every failure into a typed `RunOutcome`. `build_opencode_service(settings)` is
+the one factory: `None` on a failed preflight, the runner on a clean pass.
+
+**Ansina starts exactly two kinds of `opencode` process:** `opencode --version` (the
+preflight) and its one supervised `opencode serve`. It never runs `opencode run` or
+`opencode debug config`: every `opencode` command other than `serve` is routed through
+OpenCode's *own* auto-started background service (`opencode serve --service`, one per
+`HOME`, fixed port 49374), a daemon that caches its config at first spawn, outlives
+Ansina and is not Ansina's to stop. See "Clearing a legacy background service" below.
+
 `[opencode] enabled = false` (the default) is a byte-for-byte no-op: no directory is
 created, no file is written, nothing is logged, and no subprocess is ever spawned.
 
@@ -81,12 +81,83 @@ allow for an executor with real `bash`/`edit` reach.
 - **An isolated `HOME`** (`[opencode] isolate_home = true`, the default) — redirects
   the child's `HOME` into a subdirectory of `workspace_dir`. This is a security
   finding, not tidiness: see "The config-merge finding" below.
+- **Operator skills** (`[opencode] skills_dir`, default none) — because the isolated
+  `HOME` hides `~/.config/opencode`, skills live in a folder of yours **outside** the
+  workspace and the checkout (each skill a subfolder with a `SKILL.md`). On every
+  Ansina start, before the supervised server spawns, that folder is mirrored
+  verbatim and one-way into `<workspace_dir>/.opencode/skills/`: add a skill and
+  restart to get it, remove it at the source and restart to lose it. A symlink that
+  escapes the folder (or points at a directory) gets that whole skill refused and
+  logged, never followed; other skills still sync. Unset leaves the workspace
+  untouched. Ansina has no skill-specific logic; what a skill's commands need comes
+  from the child's environment.
+- **OpenCode's own AGENTS.md** (`[opencode] agents_md_path`, default none) — a rules
+  file of yours, **outside** the workspace and the checkout, that OpenCode loads as
+  project rules. It is deliberately not Ansina's own `AGENTS.md`: yours can let the
+  agent branch, commit, push and open PRs on the repos it works on, while Ansina's
+  repo stays human-only and is never reachable by it. On every Ansina start, before
+  the supervised server spawns, the file is copied byte for byte to
+  `<workspace_dir>/AGENTS.md` and its SHA-256 is logged
+  (`opencode AGENTS.md provisioned`), so you can tell which version a run saw. Edit
+  the source and restart to change it. A path that is not a file, is inside the
+  workspace, or is inside an ansina checkout fails at load. Unset leaves the
+  workspace untouched. One workspace-level file is the default; a clone's own
+  `AGENTS.md` stays the agent's business. A generic starting point:
+  [`opencode-agents.example.md`](opencode-agents.example.md).
+- **Operator MCP servers** (`[opencode.mcp.<name>]`, default none) — `type = "local"`
+  (`command` argv list, optional `environment`) or `type = "remote"` (`url`, optional
+  `headers`, e.g. for auth), plus `enabled` (default true), mirroring OpenCode's own
+  `mcp` config and emitted verbatim into the same `OPENCODE_CONFIG_CONTENT`. Ansina
+  knows nothing about any server. **Secrets never go in the TOML, and the way a
+  credential reaches a server is the service's `.env`:** put `MULTICA_TOKEN=...` in
+  `.env` (which the service sources into Ansina's environment) and reference it as
+  `headers = { Authorization = "Bearer {env:MULTICA_TOKEN}" }` or
+  `environment = { MULTICA_TOKEN = "{env:MULTICA_TOKEN}" }`. The rendered config
+  names the variable, never the value, and **Ansina copies exactly the variables the
+  enabled servers' templates name** from its own environment into the OpenCode
+  child's (nothing else; a variable that is not set is logged **by name** and that
+  server runs without it). Each forwarded value is registered with the log/telemetry
+  redactor. At load, a secret-shaped literal in `command`/`url`/`environment`/
+  `headers`, a literal under a secret-shaped name (`*_TOKEN`, `Authorization`,
+  `X-Api-Key`, `Cookie`, ...), credentials in the URL, or a template naming an
+  `ANSINA_*` variable (Ansina's own API token, Brain key, S3 keys) is an error; the
+  error report never echoes values under `opencode.mcp`. **Configured = allowed:**
+  listing an enabled server is consent to its tools, so the renderer adds
+  `"<name>_*": "allow"` to `permission` (OpenCode names an MCP tool
+  `<server>_<tool>`; `<name>` is limited to `[A-Za-z0-9][A-Za-z0-9_-]*` so it can
+  never widen the glob) and, once, `"execute": "allow"`: OpenCode v2 reaches MCP
+  tools through its Code Mode `execute` tool, which the deny floor would otherwise
+  hide from the model (so a connected server would offer it nothing). `execute`
+  only orchestrates calls; each one is still checked under its own
+  `<server>_<tool>` action. A disabled or unconfigured server gets no rule and stays
+  behind the `"*": "deny"` floor. This is a deliberate softening of
+  deny-by-default for MCP only: a configured server's tools run without a
+  per-call gate, so the detection layer is the Heart's tool-name/denial signals
+  and the `kind=opencode/` telemetry. An operator-named deny in
+  `[opencode.permission] additional` (e.g. `"multica_delete*" = "deny"`, or
+  `execute = "deny"` to switch MCP off) is emitted after the allow and still wins. Changing the set, or a token in `.env`,
+  takes an Ansina restart (config and environment are snapshotted when the server
+  is built). Check what OpenCode actually loaded with `GET /api/mcp` on the
+  supervised server (status `connected` / `needs_auth` / `failed`).
 - **A deny-by-default permission block** (`[opencode.permission]`) — `"*": "deny"` is
   always the floor; `edit`/`bash` are Ansina's own typed modes (`workspace`/
-  `allowlist`), translated into OpenCode's native glob-map shape by
+  `allowlist`/`denylist`), translated into OpenCode's native glob-map shape by
   `ansina.opencode.config`. `"ask"` is unrepresentable anywhere in this section by
   construction — a headless `--auto` run has nobody to answer a prompt, so an `"ask"`
   value would hang a real run until its own timeout.
+- **A broad shell with a mandatory denylist** (`bash = "denylist"`) — for work that
+  needs more than a handful of commands: `"*": "allow"` first, then a built-in floor,
+  then your `bash_deny` globs, all denies, so each one wins (last match wins). The
+  floor is not a setting and `bash_deny` only adds to it: `sudo*`/`su *`/`doas*`,
+  `launchctl*`/`systemctl*`, `rm -rf /*` and `rm -rf ~*`, `chmod -R*`/`chown*`,
+  `curl*|*sh*`/`wget*|*sh*`/`*| bash*`/`*| sh*`, `ssh*`/`scp*`, and any command
+  naming the ansina checkout the daemon runs from. `make`, `uv`, `git` (including
+  `git push`: repository scope is the token's job, not a glob's) and `multica`
+  run. A denied command fails with a visible permission denial. **This is
+  best-effort, not a sandbox** — a shell has endless ways round a pattern; the real
+  boundaries are the OS user having no sudo, workspace confinement and OpenCode's
+  `external_directory` check. `additional` may not name `bash`/`shell` in this mode
+  (it would replace the floor).
 - **An explicit env allow-list** (`ansina.opencode.env.build_opencode_env`) — only
   `PATH`/`TMPDIR` are inherited unfiltered; everything else (the provider API key,
   operator-named `inherit_env_names` entries) is named explicitly. Any
@@ -94,6 +165,18 @@ allow for an executor with real `bash`/`edit` reach.
   `*TOKEN*`) is refused outright at config-load time — `inherit_env_names` can never
   be used to smuggle a real secret into the child's environment under cover of a
   legitimate-looking name.
+- **Explicit credentials** (`[opencode] secret_env_names`, default none) — for a token
+  a run's own commands need (e.g. `["MULTICA_TOKEN", "GITHUB_TOKEN"]` so `multica` and
+  `gh` work): put the value in the service's `.env`, list only the **name** here.
+  Ansina copies each named variable from its own environment into the OpenCode child's
+  and registers the value with the log/telemetry redactor, so a command that echoes it
+  comes out as `***` in `opencode_runs`, telemetry and logs. A name that is not set is
+  logged by name at startup and the run proceeds without it. It is a separate list from
+  `inherit_env_names` on purpose (ordinary configuration vs. credentials handed over
+  deliberately): an `ANSINA_*` name is refused in both, and a name listed in both is a
+  load error. Read once at startup — a changed variable means restarting Ansina. The
+  set is shared by every run (no per-run scoping). Scope a GitHub token to the repos
+  OpenCode works on, with no access to the ansina repo.
 
 ## The config-merge finding (and its residual risk)
 
@@ -129,10 +212,11 @@ above only isolated the file Ansina used to write.
 **Residual risk, named rather than solved**: managed config files and macOS managed
 preferences outrank even `OPENCODE_CONFIG_CONTENT`, and redirecting `HOME` does not
 remove either from the merge chain — neither lives at a path this module can read and
-account for directly. `ansina.opencode.preflight`'s own final check re-reads the
-*effective*, fully-resolved permissions (`opencode debug config`) and refuses to
-proceed if anything looser than configured — or a literal `"ask"` anywhere — crept in
-from a layer above Ansina's own. This is the check that actually catches that case;
+account for directly. Once the supervised server is up, `ansina.opencode.permission_check` re-reads the
+*effective*, fully-resolved permissions from that server's own `GET /api/config` and
+refuses it if anything looser than configured — or a literal `"ask"` anywhere — crept
+in from a layer above Ansina's own, or if the answer cannot be read at all (it fails
+closed). This is the check that actually catches that case;
 everything else here only makes the *common* case (an ordinary global config file)
 unreachable.
 
@@ -156,45 +240,134 @@ directory — it does log one `WARNING` line naming the skip reason, the same wa
 including "disabled." That's calling the preflight function directly, though; nothing
 in the daemon's own boot sequence calls it yet (no route or tick-loop caller exists),
 so an ordinary `uv run ansina` with the default config logs nothing about OpenCode at
-all. With `enabled = true` and `[telemetry] enabled = true`, this snippet preflights
-for real: binary resolution, an optional pinned-version check, workspace provisioning,
-the generated config's own in-memory JSON round-trip, and the effective-permission
-assertion above — returning `None` (with a specific logged skip reason) on any failed
-check, or (issue #75) a real, ready-to-call `OpencodeCliRunner` on a clean pass.
-Neither CI leg installs `opencode` (same reasoning as Vector — see
-`docs/dev-mode.md`), so both always exercise the "binary not found" skip path for real.
+all. With `enabled = true` and `[telemetry] enabled = true`, the preflight checks, for
+real: binary resolution, an optional pinned-version check (`opencode --version`),
+workspace provisioning and the generated config's own in-memory JSON round-trip —
+returning `None` (with a specific logged skip reason) on any failed check. Neither CI
+leg installs `opencode` (same reasoning as Vector — see `docs/dev-mode.md`), so both
+always exercise the "binary not found" skip path for real. The effective-permission
+check is not part of the preflight: it needs the running server (see below).
 
-Driving a real run, once a pinned `opencode` binary is installed (see "Installing it"
-above) and `[opencode] enabled = true`/`[telemetry] enabled = true` are configured:
+To drive a real run end to end, with a real `opencode` installed (see "Installing it")
+use `make opencode-smoke` (or `make remote-opencode` for the Mac Mini). It boots the
+daemon, writes a file into the workspace, submits a prompt that forces a `read` tool
+call, and checks that the run succeeded, that `tool_call_count` is at least 1, that the
+telemetry lines landed, and — after a clean daemon stop — that no `opencode serve` is
+left behind and nothing listens on the server port or on 49374.
+
+For `[opencode.mcp]`, `make opencode-mcp-smoke` (or `make remote-opencode-mcp` for the
+Mac Mini) needs a real model as well: OpenCode offers MCP tools to the model only when
+its permission set allows Code Mode's `execute`, so a server that `GET /api/mcp` shows
+as `connected` can still be useless. It configures two fake MCP servers (a stdio one
+fed a secret through `environment`, an HTTP one that returns 401 without the
+`Authorization` header built from a second secret), submits a run that must call a
+tool of each, and checks that both results reached telemetry, that the HTTP server saw
+the right header on `tools/call`, that the stdio server got its secret and no
+`ANSINA_*` variable, and that neither secret appears in telemetry, the daemon log or
+SQLite. The model and key come from the same `ansina.toml`/`.env` the service uses;
+the remote form runs from a throwaway `git worktree` so a daemon already running from
+the host's checkout is never disturbed.
+
+Every classified event is recorded (`RunEvent.type`/`raw_type`/`payload` — `payload`
+truncated to `[opencode] max_event_bytes` and redacted). `RunEventType` has only the
+members real v2.1.4 captures justified (`tool_call`, `tool_result`, `permission_denied`,
+`error`, `text`, else `other` with `raw_type` kept); see `ansina.opencode.events`.
+`GET /opencode/runs/{id}` reports real `tool_call_count`/`permission_denied_count`.
+
+## The supervised `opencode serve`
+
+With `[opencode] enabled = true` and a clean preflight, Ansina runs its own
+`opencode serve --hostname 127.0.0.1 --port <server_port>`, spawned at daemon boot with
+the allow-list environment and rendered config (the isolated `HOME`,
+`OPENCODE_CONFIG_CONTENT`, `cwd = workspace_dir`). The config is captured when the
+daemon builds, so **restarting Ansina is what applies a changed setting** — for example
+a tightened `[opencode.permission]` — to the server.
+
+- **Loopback only.** The hostname is fixed at `127.0.0.1`; there is no setting for it.
+- **Fixed port, never reused, never killed.** `[opencode] server_port` (default `4096`,
+  OpenCode's own default; range 1024-65535) is checked before every spawn. If something
+  that is *not* Ansina's own recorded server holds it, Ansina logs `server_port <n> is
+  already in use ... refusing to reuse it` and starts nothing. Free the port (e.g.
+  `lsof -iTCP:4096 -sTCP:LISTEN`, then stop that process) or change `server_port`; the
+  monitor starts the server once the port frees.
+- **Crash recovery.** Ansina records the server it started (pid, start time and full
+  command line, in its SQLite database). If the daemon dies uncleanly the server keeps
+  running; the next boot recognises *that exact process* (a recycled pid never matches),
+  terminates it and its descendants (logging `reaping the server a previous daemon left
+  running`) and starts its own. One limit: if the server itself is already gone, tool
+  processes it had started were re-parented to init and cannot be traced back to it.
+- **Restarts.** If the server dies it is restarted: immediately the first time, then
+  after 1s, 2s, 4s ... (capped at 30s) while restarts keep failing.
+- **Shutdown.** Stopping the daemon first cancels in-flight runs (so each can interrupt
+  its session while the server is still up), then terminates the server, waits up to
+  `[opencode] shutdown_timeout_seconds`, then kills it **and every process it started**.
+  On a plain `SIGTERM` the real server cleans up its own tool shells; the explicit kill
+  covers a server that has to be killed (the timeout, the reap above, a crash), because
+  its tool shells run in their own session and would otherwise survive.
+- **Permission check, fail closed.** Once the server answers, Ansina reads its
+  `GET /api/config` and compares the effective permissions to what it rendered. A
+  looser, `ask`-bearing, unreadable or rule-less answer stops the server, keeps
+  `opencode_server` false, **pauses run intake** and does not restart it in this
+  process: a fresh server from the same inputs would answer the same. Fix the cause (a
+  global or managed OpenCode config layer) and restart Ansina.
+- **Readiness.** `GET /readyz` includes an `opencode_server` check: `true` once the
+  server answers an authenticated `GET /api/info` with 200, passed the permission check
+  and its process is alive. A server that cannot start never takes the daemon down; it
+  shows up as `opencode_server: false` and a 503 from `/readyz`, and runs fail fast. A
+  spawn counts only if that succeeds within `[opencode] server_startup_timeout_seconds`
+  (default 30).
+- **Its password.** The server's `/api/*` routes require HTTP basic auth (username
+  `opencode`). Ansina generates one password per daemon process, in memory only, and
+  gives it to the server as `OPENCODE_SERVER_PASSWORD`; it never appears in argv or
+  logs. (Without one the real server invents its own and prints it to stdout, i.e. into
+  the daemon's log.)
+
+**Verified against a real `opencode` v2.1.4** (not only the fake): ready in about 0.5s;
+loopback-only; neither `--version` nor `serve` starts the background service (port 49374
+stays free); a real run reports `tool_call_count >= 1`; a clean stop leaves no `opencode
+serve` and frees the port; with the daemon `SIGKILL`ed, the orphaned server is reaped by
+the next boot; a tool shell started by the server survives a `SIGKILL` of the server
+unless its descendants are killed explicitly.
+
+### Clearing a legacy background service
+
+Earlier Ansina versions ran `opencode run` and `opencode debug config`, each of which
+auto-starts OpenCode's own background service and leaves it running. Nothing in Ansina
+starts one now, and nothing stops one either, so clear any leftover **once**:
 
 ```bash
-uv run python -c "
-import asyncio
-
-from ansina.config import load_settings
-from ansina.opencode import RunRequest, build_opencode_service
-
-settings = load_settings()
-service = build_opencode_service(settings)
-if service is None:
-    raise SystemExit('preflight failed — see the logged WARNING for why')
-
-outcome = asyncio.run(
-    service.run(RunRequest(prompt='say hello'), lambda event: print(event))
-)
-print(outcome)
-"
+ps -eo pid,args | grep "opencode serve --service"   # any listed? it is a leftover
+HOME=<workspace_dir>/.home opencode service stop    # the HOME Ansina used
+lsof -iTCP:49374 -sTCP:LISTEN                       # expect no output
 ```
 
-Every classified event prints as it arrives (`RunEvent.type`/`raw_type`/`payload` —
-`payload` already truncated to `[opencode] max_event_bytes` and redacted); the final
-`RunOutcome` reports `status` (`completed`/`failed`/`timeout`), the real exit code, and
-counts of emitted/skipped events. `RunEventType`'s own lookup table is intentionally
-empty as of #75 (see `ansina.opencode.events`'s module docstring) — every event
-normalizes to `RunEventType.OTHER` today, with `raw_type` carrying the real,
-as-emitted string regardless; a captured sample from a real run like this one is what
-a future change would use to populate that table with confirmed, not guessed, OpenCode
-event-type literals.
+If more than one `HOME` was ever used, stop each (or `kill` the listed pids). Until it is
+gone, a leftover can still collide on port 49374 with any `opencode` CLI command run
+from a different `HOME`.
+
+## The HTTP runner
+
+`OpencodeHttpRunner` is the only runner. A run creates (or reuses) a session with `POST
+/api/session`, subscribes to the server's `GET /api/event` stream, sends the prompt with
+`POST /api/session/{id}/prompt`, and ends when the session's `session.execution.succeeded`
+/ `.failed` / `.interrupted` event arrives. Because the server is Ansina's own, a run
+always sees Ansina's current config.
+
+- **One API.** `POST /opencode/runs`, `queue_max_depth` / `max_concurrent_runs` / size
+  caps / `run_timeout_seconds` and the `kind=opencode/` telemetry apply as documented
+  here. Every event of the run's session is recorded — an event Ansina does not
+  recognise is kept as `other` with its raw type, never dropped.
+- **Timeout and cancel interrupt the turn.** Ansina calls the session's `interrupt`
+  endpoint (best effort) so the server does not keep running a model turn nobody awaits;
+  a timeout then ends the run as `timeout`.
+- **Needs a healthy server.** If `/readyz` `opencode_server` is false the run fails fast
+  with a connection error instead of waiting.
+- **It never approves a permission request.** Ansina's deny-by-default config is the
+  policy; `auto_approve` is accepted but has no effect.
+- **The server's API is self-described as experimental.** The behavior above was
+  verified against OpenCode v2.1.4 (a captured `/openapi.json` and SSE streams are
+  pinned in `tests/unit/opencode/fixtures/`), so pin `required_version_prefix`.
+
 
 ## Run telemetry: `kind=opencode/`
 
@@ -289,18 +462,10 @@ handler at all), composed alongside `JournalDecisionHandler`/
 - **`nudge`** — resubmits a fixed, code-generated continuation prompt against a
   stalled run's own `--session`, since `AgentRunner` is one-shot per call with no
   interactive stdin to send more input to a still-running process.
-- **`compact`** — ships a real, verified `unsupported` outcome as of this issue.
-  Verified against a real, installed OpenCode v2.1.4 binary: a compact entry
-  point does exist (`POST /api/session/{id}/compact`, "Compact session" in the
-  binary's own `/openapi.json`), but there is no CLI subcommand or flag for it
-  anywhere (`opencode --help`, every subcommand's own `--help`, and
-  `opencode session --help` were all checked directly) — it is reachable only
-  over the HTTP API `opencode serve` exposes, not through the one-shot
-  `opencode run` subprocess model `OpencodeCliRunner` uses. A documented no-op,
-  not a silent gap: wiring the real endpoint needs a second, server-based
-  `AgentRunner` adapter, which that port's own module docstring already
-  anticipates as a pure, future append ("a future `opencode serve` + httpx
-  adapter") — out of scope here.
+- **`compact`** — ships a real, verified `unsupported` outcome. A compact entry point
+  does exist (`POST /api/session/{id}/compact`, "Compact session" in the binary's own
+  `/openapi.json`), but nothing in Ansina calls it: the CLI never had a flag for it and
+  `OpencodeHttpRunner` does not use it. A documented no-op, not a silent gap.
 - **`pause_intake`** — calls the exact same `OpencodeRunService.pause_intake()`
   method `POST /opencode/intake/pause` does.
 - **`escalate_to_brain`** — reuses `BrainEscalationHandler`'s own
@@ -331,9 +496,9 @@ and how to pin `required_version_prefix` against a specific OpenCode v2 release 
 raw-prefix match against the trimmed `--version` output, e.g. `"opencode v2."` —
 never a v1 release, which this project doesn't target and whose own `--version`
 output shape differs, as "Installing it" above explains). Issue #75 adds the keys
-`OpencodeCliRunner` itself reads: `run_timeout_seconds`/`shutdown_timeout_seconds`
+the runner reads: `run_timeout_seconds`/`shutdown_timeout_seconds`
 (the per-run wall-clock cap and its terminate→kill grace window),
-`max_concurrent_runs`/`queue_max_depth` (how many children may run at once, and how
+`max_concurrent_runs`/`queue_max_depth` (how many runs may execute at once, and how
 large a backlog of admitted-but-not-yet-running calls is allowed before a further one
 is refused with `OpencodeBusyError`), `max_prompt_chars`/`max_event_bytes`/
 `max_run_output_bytes` (three independent size caps — the request itself, one
@@ -344,3 +509,6 @@ intake kill switch's boot-time state read from: `max_runs_retained`/
 `run_retention_days` (the identical two-bound sweep shape `[heart.journal]`
 `max_entries`/`retention_days` already use) and `intake_paused_on_boot` (whether
 `OpencodeRunService` starts with intake paused — independent of `enabled` itself).
+`server_port` and `server_startup_timeout_seconds` configure the supervised
+`opencode serve` (see "The supervised `opencode serve`" above), and `runner` (`"cli"`
+or `"http"`) picks the runner (see "The HTTP runner" above).

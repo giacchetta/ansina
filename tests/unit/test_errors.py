@@ -11,6 +11,7 @@ from ansina.errors import (
     OpencodeBusyError,
     OpencodeError,
     OpencodeRunFailedError,
+    OpencodeServerPortInUseError,
     OpencodeUnavailableError,
     StorageError,
 )
@@ -79,3 +80,8 @@ def test_opencode_busy_error_has_stable_code() -> None:
 def test_opencode_run_failed_error_has_stable_code() -> None:
     assert issubclass(OpencodeRunFailedError, OpencodeError)
     assert OpencodeRunFailedError.code == "ansina.opencode.run_failed"
+
+
+def test_opencode_server_port_in_use_error_code() -> None:
+    assert issubclass(OpencodeServerPortInUseError, OpencodeError)
+    assert OpencodeServerPortInUseError.code == "ansina.opencode.server_port_in_use"

@@ -1,18 +1,14 @@
 """Preflight checks for the OpenCode child, and `build_opencode_service` — the
 `None`-when-off factory that is the real `ansina.opencode` entry point. See
-issue #74 (the checks themselves) and issue #75 (the runner they gate).
+issue #74 (the checks) and issue #107 (what they no longer do).
 
-No executor is spawned by `preflight()` itself, in this issue or the next —
-it only ever confirms the child *could* run (`opencode --version`, `opencode
-debug config`); `OpencodeCliRunner.run()` (`ansina.opencode.runner`, issue
-#75) is the first thing that actually spawns a real `opencode` process to do
-work, and `build_opencode_service` below is what hands a caller one, already
-wired to the preflight-resolved `opencode_path` — a failed preflight still
-means `None`, the same shape it always has. `preflight()` itself does call
-out to the real binary twice — the first module in this codebase to shell out
-from outside `ansina.dev`'s boot-time exception or `heart.eval`'s dev-tooling
-boundary; see `ansina.opencode`'s own module docstring for the further-
-widened invariant issue #75 introduces for the actual runner.
+`preflight()` confirms, before anything is started, that the child *could* run:
+the binary resolves, `opencode --version` matches the pinned prefix, the workspace
+exists and the rendered config is valid JSON. It never asks `opencode debug config`:
+that command (like `opencode run`) goes through OpenCode's auto-started background
+service, a process Ansina does not own and cannot stop. The effective-permission
+check lives in `ansina.opencode.permission_check` and runs against the supervised
+server once it is up (`ansina.opencode.server`).
 """
 
 from __future__ import annotations
@@ -22,14 +18,14 @@ import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
-from typing import Any, NamedTuple, Protocol
+from typing import Protocol
 
 from ansina.config.settings import Settings
 from ansina.logging import get_logger
 from ansina.opencode.config import render_opencode_config
 from ansina.opencode.env import build_opencode_env
-from ansina.opencode.runner import OpencodeCliRunner
+from ansina.opencode.http_runner import OpencodeHttpRunner
+from ansina.opencode.runner import AgentRunner
 from ansina.opencode.workspace import ensure_workspace
 
 logger = get_logger(__name__)
@@ -67,174 +63,6 @@ class OpencodePreflightResult:
 def _skip(reason: str) -> OpencodePreflightResult:
     logger.warning("opencode: not started", extra={"reason": reason})
     return OpencodePreflightResult(opencode_path=None, skip_reason=reason)
-
-
-class _Rule(NamedTuple):
-    action: str
-    resource: str
-    effect: str
-
-
-# Ansina's own `bash` permission key is OpenCode v2's `shell` action in the rule
-# list `opencode debug config` reports (verified against a real capture, see
-# `tests/unit/opencode/fixtures/debug_config_v2.json`); every other key this
-# module renders keeps its name.
-_ACTION_RENAMES = {"bash": "shell"}
-
-
-def _scan_for_ask(value: Any, path: str) -> list[str]:  # noqa: ANN401
-    """Recursively walks a resolved permission structure (scalars, objects and
-    lists, at any depth) looking for a literal `"ask"` anywhere — a headless
-    `--auto` run has nobody to answer a prompt, so even one surviving `"ask"`
-    (e.g. from a global config layer this module's own `HOME` redirect didn't
-    reach) would hang a real run until its timeout.
-    """
-    if isinstance(value, str):
-        return [path] if value == "ask" else []
-    if isinstance(value, dict):
-        found: list[str] = []
-        for key, nested in value.items():
-            found.extend(_scan_for_ask(nested, f"{path}.{key}" if path else str(key)))
-        return found
-    if isinstance(value, list):
-        found = []
-        for index, nested in enumerate(value):
-            found.extend(_scan_for_ask(nested, f"{path}[{index}]"))
-        return found
-    return []
-
-
-def _configured_rules(settings: Settings) -> list[_Rule]:
-    """What this module itself rendered, flattened into the same ordered
-    `(action, resource, effect)` rule list OpenCode reports back. Emission
-    order is preserved exactly (`"*"` floor, allowlist, denylist last — see
-    `ansina.opencode.config`), because last-match-wins makes it the contract.
-    """
-    rules: list[_Rule] = []
-    for key, value in render_opencode_config(settings)["permission"].items():
-        action = _ACTION_RENAMES.get(key, key)
-        if isinstance(value, dict):
-            rules.extend(_Rule(action, glob, effect) for glob, effect in value.items())
-        else:
-            rules.append(_Rule(action, "*", value))
-    return rules
-
-
-def _effective_rules(effective: list[Any]) -> list[_Rule]:
-    """The well-formed entries of `effective`, in order. A malformed entry is
-    left out of the comparison here (it is still seen by `_scan_for_ask`).
-    """
-    rules: list[_Rule] = []
-    for entry in effective:
-        if not isinstance(entry, dict):
-            continue
-        action, resource, effect = (
-            entry.get("action"),
-            entry.get("resource"),
-            entry.get("effect"),
-        )
-        if (
-            isinstance(action, str)
-            and isinstance(resource, str)
-            and isinstance(effect, str)
-        ):
-            rules.append(_Rule(action, resource, effect))
-    return rules
-
-
-def _decide(rules: Sequence[_Rule], action: str, resource: str) -> str | None:
-    """The effect of the *last* rule matching `(action, resource)`, or `None`."""
-    decision: str | None = None
-    for rule in rules:
-        if fnmatchcase(action, rule.action) and fnmatchcase(resource, rule.resource):
-            decision = rule.effect
-    return decision
-
-
-def _find_looser_than_configured(settings: Settings, effective: list[Any]) -> list[str]:
-    """Two checks over the *effective* ordered rule list `opencode debug config`
-    reports (every document's `info.permissions`, concatenated in the order
-    OpenCode reports them — lowest to highest precedence, so later wins, the
-    same as within one document): (1) no `"ask"` anywhere, at any depth
-    (`_scan_for_ask`); (2) nothing the configured rules deny is allowed by the
-    effective ones. (2) is evaluated by probing every `(action, resource)`
-    pair named by either rule list — each rule's own pattern text stands in
-    for a concrete resource — with last-match-wins `fnmatch` semantics on both
-    sides, so a managed layer appending `shell curl * allow` (or a blanket
-    `* * allow`) after ours is caught wherever it sits in the list.
-    """
-    offending = [f"ask at permissions{path}" for path in _scan_for_ask(effective, "")]
-    configured = _configured_rules(settings)
-    actual = _effective_rules(effective)
-    probes = dict.fromkeys(
-        (rule.action, rule.resource) for rule in (*configured, *actual)
-    )
-    for action, resource in probes:
-        if (
-            _decide(actual, action, resource) == "allow"
-            and _decide(configured, action, resource) == "deny"
-        ):
-            offending.append(f"{action} {resource!r} allowed (configured deny)")
-    return offending
-
-
-def _resolve_effective_permission(
-    settings: Settings, opencode_path: str, *, runner: VersionRunner
-) -> list[Any] | None:
-    """`opencode debug config` prints OpenCode's own fully merged configuration
-    as a JSON **list of config-source documents** (`{"type": "directory", ...}`
-    and `{"type": "document", "info": {"permissions": [...]}}`, lowest
-    precedence first — remote, global, project, `OPENCODE_CONFIG_CONTENT`,
-    managed, ...). Each `info.permissions` is an ordered rule list of
-    `{"action", "resource", "effect"}` where the last matching rule wins.
-    Returns every document's rules concatenated in report order, or `None` when
-    the check cannot run — the command fails, its output isn't a document
-    list, or no document carries any rules. That is logged with a specific
-    line and skips only this check: it exists to catch an *extra* source of
-    looseness beyond what this module controls, so a version with no `debug
-    config` subcommand must not take down an otherwise-healthy preflight. A
-    successful read is never best-effort: any mismatch is a refusal.
-    """
-    try:
-        completed = runner(
-            [opencode_path, "debug", "config"],
-            env=build_opencode_env(settings),
-            capture_output=True,
-            text=True,
-            timeout=settings.opencode.preflight_timeout_seconds,
-            check=False,
-        )
-    except OSError, subprocess.TimeoutExpired:
-        _check_not_run("opencode debug config failed to run")
-        return None
-    if completed.returncode != 0:
-        _check_not_run(f"opencode debug config exited {completed.returncode}")
-        return None
-    try:
-        resolved = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        _check_not_run("opencode debug config output is not JSON")
-        return None
-    if not isinstance(resolved, list):
-        _check_not_run("opencode debug config output is not a list of config documents")
-        return None
-    rules: list[Any] = []
-    for document in resolved:
-        info = document.get("info") if isinstance(document, dict) else None
-        permissions = info.get("permissions") if isinstance(info, dict) else None
-        if isinstance(permissions, list):
-            rules.extend(permissions)
-    if not rules:
-        _check_not_run("opencode debug config reports no permission rules")
-        return None
-    return rules
-
-
-def _check_not_run(reason: str) -> None:
-    logger.warning(
-        "opencode: effective-permission check not run",
-        extra={"reason": reason},
-    )
 
 
 def preflight(
@@ -305,32 +133,17 @@ def preflight(
     except (TypeError, ValueError) as exc:
         return _skip(f"generated opencode config did not round-trip as JSON: {exc}")
 
-    effective = _resolve_effective_permission(settings, opencode_path, runner=runner)
-    if effective is not None:
-        offending = _find_looser_than_configured(settings, effective)
-        if offending:
-            return _skip(
-                "effective opencode permissions are looser than configured "
-                f"({', '.join(offending)}) — a global or managed OpenCode "
-                "config on this host may be merging in above ours"
-            )
-
     return OpencodePreflightResult(opencode_path=opencode_path, skip_reason=None)
 
 
 def build_opencode_service(
     settings: Settings, *, runner: VersionRunner = subprocess.run
-) -> OpencodeCliRunner | None:
+) -> AgentRunner | None:
     """`None` on any failed preflight check — the `build_vector_sidecar`/
-    `build_heart_runtime`/`build_brain_provider`/`build_report_storage`
-    no-op shape. Returns a real `OpencodeCliRunner`, already constructed
-    with the preflight-resolved `opencode_path`, on a clean pass — issue #75
-    swaps what was, through issue #74, a bare `OpencodePreflightResult`
-    sentinel for this real runner, with no change to this function's own
-    `None`-when-off contract or to any existing call site (every one of
-    which only ever checked the result for `None`).
+    `build_heart_runtime`/`build_brain_provider`/`build_report_storage` no-op shape.
+    On a clean pass, the `OpencodeHttpRunner`, which talks to the supervised server
+    `create_app` builds separately: the HTTP runner is the only runner.
     """
-    result = preflight(settings, runner=runner)
-    if result.opencode_path is None:
+    if preflight(settings, runner=runner).opencode_path is None:
         return None
-    return OpencodeCliRunner(settings, opencode_path=result.opencode_path)
+    return OpencodeHttpRunner(settings)

@@ -1,6 +1,7 @@
 # 🫀 Ansina
 
-[![CI](https://github.com/giacchetta/ansina/actions/workflows/ci.yml/badge.svg)](https://github.com/giacchetta/ansina/actions/workflows/ci.yml)
+[![E2E Ubuntu](https://github.com/giacchetta/ansina/actions/workflows/e2e-ubuntu.yml/badge.svg?branch=main&event=push)](https://github.com/giacchetta/ansina/actions/workflows/e2e-ubuntu.yml)
+[![E2E macOS](https://github.com/giacchetta/ansina/actions/workflows/e2e-macos.yml/badge.svg?branch=main&event=push)](https://github.com/giacchetta/ansina/actions/workflows/e2e-macos.yml)
 
 > A self-owned AI agent: an always-on in-process **Heart** plus a remote **Brain**, exposed over a single internal REST API. No chat channels.
 

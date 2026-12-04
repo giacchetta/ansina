@@ -7,9 +7,7 @@ from typing import Any
 import pytest
 
 from ansina.process.handles import (
-    PipedProcessHandle,
     ProcessHandle,
-    spawn_piped_subprocess,
     spawn_subprocess,
 )
 
@@ -54,45 +52,3 @@ def test_spawn_subprocess_against_a_real_child_satisfies_processhandle() -> None
     assert exit_code == 0
     assert handle.poll() == 0
     assert isinstance(handle.pid, int)
-
-
-def test_spawn_piped_subprocess_sets_start_new_session_and_pipe_kwargs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, Any] = {}
-
-    class _FakePopen:
-        def __init__(self, argv: Any, **kwargs: Any) -> None:
-            captured["argv"] = list(argv)
-            captured.update(kwargs)
-            self.pid = 1000
-
-    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
-
-    handle = spawn_piped_subprocess(["true"], env={"PATH": "/usr/bin"}, cwd=None)
-
-    assert isinstance(handle, _FakePopen)
-    assert captured["argv"] == ["true"]
-    assert captured["env"] == {"PATH": "/usr/bin"}
-    assert captured["start_new_session"] is True
-    assert captured["stdout"] is subprocess.PIPE
-    assert captured["stderr"] is subprocess.PIPE
-    assert captured["text"] is True
-    assert captured["bufsize"] == 1
-
-
-def test_spawn_piped_subprocess_against_a_real_child_streams_text_lines() -> None:
-    """A real child, not a fake — proves the pipes really are text-mode and
-    really are readable line by line, the whole point of `PipedProcessHandle`
-    over the bare `ProcessHandle` `spawn_subprocess` returns.
-    """
-    handle: PipedProcessHandle = spawn_piped_subprocess(
-        [sys.executable, "-c", "print('one'); print('two')"],
-        env={"PATH": "/usr/bin"},
-        cwd=None,
-    )
-    assert handle.stdout is not None
-    lines = [line.rstrip("\n") for line in handle.stdout]
-    assert lines == ["one", "two"]
-    assert handle.wait(timeout=5.0) == 0
-    assert handle.stderr is not None

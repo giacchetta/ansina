@@ -1,0 +1,26 @@
+name: E2E (macOS)
+
+# Runs on ready (non-draft) PRs and on every push to main: the last gate
+# before main, and the source of the README badge for this OS.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    # github.event.pull_request.draft is null on push/dispatch, so those run.
+    if: ${{ !github.event.pull_request.draft }}
+    uses: ./.github/workflows/_e2e.yml
+    with:
+      os: macos-26

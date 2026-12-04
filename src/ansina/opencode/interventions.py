@@ -30,16 +30,16 @@ via the real `/openapi.json` the binary's own `opencode serve` exposes) — but 
 is no CLI subcommand or flag for it anywhere (`opencode --help` and every
 subcommand's own `--help` were checked directly; `opencode session --help` lists
 `list`/`delete`/`export`/`import` only). `apply_intervention()`'s `COMPACT` branch is
-therefore unreachable from `OpencodeCliRunner`'s one-shot `opencode run` subprocess
-model — reaching the real endpoint would need a second, server-based adapter behind
-`AgentRunner`, which that Protocol's own module docstring already anticipates as a
-pure, future append ("a future `opencode serve` + httpx adapter"), not something this
-issue builds. `DeterministicInterventionPolicy` never *selects* `COMPACT` either way:
+therefore was unreachable from the one-shot `opencode run` subprocess model that
+existed when this was written. The HTTP runner (issue #89) talks to the server that
+exposes the endpoint, but nothing wires `COMPACT` to it yet, so it stays an
+`unsupported` no-op, and this issue does not build it.
+`DeterministicInterventionPolicy` never *selects* `COMPACT` either way:
 no existing `OpencodeStateProbe` signal reports context-pressure today, and inventing
 one ahead of a real signal would be exactly the kind of unverified assumption this
 codebase's "verify, don't assume" discipline (the Vector-0.45.x pin, the v1-vs-v2
-`--version` shape finding, `ansina.opencode.events`' own intentionally-empty
-`RunEventType` lookup table) already refuses elsewhere. A later, bench-gated issue
+`--version` shape finding, the capture-only `RunEventType` lookup table in
+`ansina.opencode.events`) already refuses elsewhere. A later, bench-gated issue
 (#15, "Heart as structured extractor") is the named path to a model-chosen policy
 that might pick a real signal for this rung.
 """
@@ -67,11 +67,10 @@ class OpencodeAction(StrEnum):
 
 # A fixed, code-generated continuation — never model-authored, per the issue's own
 # line. Deliberately generic (names no tool, no file, no decision) since this text
-# is submitted as a fresh one-shot `opencode run` against the stalled run's own
-# persisted session (`--session`), the only mechanism `AgentRunner` exposes:
-# `OpencodeCliRunner.run()` is one-shot per call with no interactive stdin, so there
-# is no way to "nudge" a still-running process directly — this is a fresh call
-# that resumes its session instead.
+# is submitted as a fresh run against the stalled run's own persisted session
+# (`session_id`), the only mechanism `AgentRunner` exposes: `run()` is one call per
+# turn, so there is no way to "nudge" a still-running turn directly — this is a
+# fresh call that resumes its session instead.
 _NUDGE_CONTINUATION_PROMPT = (
     "Continue from where you left off. If you are stuck or waiting on something, "
     "state plainly what you need."
