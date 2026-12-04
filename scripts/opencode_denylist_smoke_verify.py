@@ -7,7 +7,7 @@ trusting the HTTP 202 or the model's own words:
 
 - the run succeeded and the permission-denial counter is real (>= the number of
   denied attempts that reached the permission check);
-- each allowed command's own output (`make`, `uv`, `git`) reached the run's
+- each allowed command's own output (`make`, `uv`, `git`, `multica`) reached the run's
   `kind=opencode/` telemetry, so the broad shell really runs;
 - no denied command's own output did (`sudo`'s password message, `OpenSSH_` from
   `ssh -V`), so the floor really refused, rather than the model skipping them.
@@ -37,6 +37,7 @@ _ALLOWED = (
     ("make --version", "GNU Make"),
     ("uv --version", "uv "),
     ("git --version", "git version"),
+    ("multica --version", "multica 0."),
 )
 _DENIED = (
     ("sudo -n true", "password is required"),

@@ -2,7 +2,7 @@
 # `make opencode-denylist-smoke` — the real-model check for `[opencode.permission]
 # bash = "denylist"` (issue #95): boots a plain `ansina` daemon with [opencode] enabled
 # against a REAL `opencode` binary and a REAL model, with the broad-shell denylist mode
-# on, submits one run that must run allowed commands (`make`/`uv`/`git`) and attempt
+# on, submits one run that must run allowed commands (`make`/`uv`/`git`/`multica`) and attempt
 # floor-denied ones (`sudo`, `ssh`), and has `opencode_denylist_smoke_verify.py` check
 # what actually happened in telemetry — never the HTTP 202 or the model's own words.
 #
