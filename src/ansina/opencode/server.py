@@ -75,7 +75,11 @@ from ansina.config.settings import Settings
 from ansina.dev.sidecar import SupervisedProcess
 from ansina.errors import OpencodeServerPortInUseError
 from ansina.logging import get_logger
-from ansina.opencode.env import build_opencode_env, unset_mcp_secret_names
+from ansina.opencode.env import (
+    build_opencode_env,
+    unset_mcp_secret_names,
+    unset_secret_env_names,
+)
 from ansina.opencode.permission_check import check_server_permissions
 from ansina.opencode.proctree import (
     IdentityLookup,
@@ -496,6 +500,11 @@ def build_opencode_server(
     for name in unset_mcp_secret_names(settings):
         logger.warning(
             f"{_LOG_LABEL}: an MCP server's credential variable is not set",
+            extra={"variable": name},
+        )
+    for name in unset_secret_env_names(settings):
+        logger.warning(
+            f"{_LOG_LABEL}: a [opencode] secret_env_names variable is not set",
             extra={"variable": name},
         )
     workspace: Path = opencode.workspace_dir

@@ -1186,7 +1186,9 @@ class OpencodeSettings(BaseModel):
     needed for it here). `inherit_env_names` is validated the opposite
     direction: it refuses an entry that could smuggle a secret into the
     child's environment under cover of this allow-list (see
-    `_looks_unsafe_to_inherit` above).
+    `_looks_unsafe_to_inherit` above). `secret_env_names` is the explicit,
+    separate list for credentials the operator *does* want handed over; it
+    refuses only `ANSINA_*`, and shares no name with `inherit_env_names`.
 
     See `Settings._refuse_unobserved_executor` for the cross-section rule this
     model's own `enabled` flag participates in — `[opencode] enabled = true`
@@ -1257,6 +1259,15 @@ class OpencodeSettings(BaseModel):
     # `ansina.dev.vector.build_vector_env`'s `_INHERITED_ENV_NAMES` already
     # uses. See `_looks_unsafe_to_inherit` above for what's refused outright.
     inherit_env_names: tuple[str, ...] = ()
+    # Credentials handed to the OpenCode child on purpose (issue #93), e.g.
+    # `["MULTICA_TOKEN", "GITHUB_TOKEN"]`: each named variable is copied from
+    # Ansina's own environment (the service's `.env`) into the child's, and its
+    # value is registered with `ansina.logging.redaction`. A different list from
+    # `inherit_env_names` on purpose — that one is ordinary configuration and
+    # refuses token-shaped names; this one is the explicit exception. Both refuse
+    # `ANSINA_*` (the agent never gets Ansina's own API token, Brain key or S3
+    # keys) and a name cannot be in both. One shared set for every run.
+    secret_env_names: tuple[str, ...] = ()
     preflight_timeout_seconds: float = Field(default=30.0, gt=0)
     # Issue #75 (`ansina.opencode.runner`) — a run's own wall-clock cap, and the
     # terminate->kill grace window once it's hit. `shutdown_timeout_seconds`
@@ -1425,6 +1436,36 @@ class OpencodeSettings(BaseModel):
                 f"rejected: {', '.join(rejected)}"
             )
         return value
+
+    @field_validator("secret_env_names")
+    @classmethod
+    def _validate_secret_env_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        rejected = [
+            name
+            for name in value
+            if name.upper().startswith(_INHERIT_ENV_FORBIDDEN_PREFIX)
+        ]
+        if rejected:
+            raise ValueError(
+                "opencode.secret_env_names must not include an ANSINA_-prefixed "
+                "name — Ansina's own credentials are never handed to OpenCode — "
+                f"rejected: {', '.join(rejected)}"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_env_name_lists_are_disjoint(self) -> OpencodeSettings:
+        """`inherit_env_names` (ordinary configuration) and `secret_env_names`
+        (credentials handed over on purpose) mean different things and cannot
+        share a name.
+        """
+        shared = sorted(set(self.inherit_env_names) & set(self.secret_env_names))
+        if shared:
+            raise ValueError(
+                "opencode.inherit_env_names and opencode.secret_env_names must not "
+                f"share a name — listed in both: {', '.join(shared)}"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_workspace_outside_ansina_checkout(self) -> OpencodeSettings:

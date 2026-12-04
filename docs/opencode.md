@@ -139,6 +139,18 @@ allow for an executor with real `bash`/`edit` reach.
   `*TOKEN*`) is refused outright at config-load time — `inherit_env_names` can never
   be used to smuggle a real secret into the child's environment under cover of a
   legitimate-looking name.
+- **Explicit credentials** (`[opencode] secret_env_names`, default none) — for a token
+  a run's own commands need (e.g. `["MULTICA_TOKEN", "GITHUB_TOKEN"]` so `multica` and
+  `gh` work): put the value in the service's `.env`, list only the **name** here.
+  Ansina copies each named variable from its own environment into the OpenCode child's
+  and registers the value with the log/telemetry redactor, so a command that echoes it
+  comes out as `***` in `opencode_runs`, telemetry and logs. A name that is not set is
+  logged by name at startup and the run proceeds without it. It is a separate list from
+  `inherit_env_names` on purpose (ordinary configuration vs. credentials handed over
+  deliberately): an `ANSINA_*` name is refused in both, and a name listed in both is a
+  load error. Read once at startup — a changed variable means restarting Ansina. The
+  set is shared by every run (no per-run scoping). Scope a GitHub token to the repos
+  OpenCode works on, with no access to the ansina repo.
 
 ## The config-merge finding (and its residual risk)
 

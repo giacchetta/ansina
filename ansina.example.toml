@@ -588,6 +588,18 @@ provider_base_url = ""
 # legitimate-looking name.
 inherit_env_names = []
 
+# Credentials handed to the OpenCode child on purpose, by variable *name*
+# (e.g. ["MULTICA_TOKEN", "GITHUB_TOKEN"]); the values stay in the service's
+# `.env`, never here. Each named variable is copied from Ansina's own
+# environment into the child's and registered for log/telemetry redaction; a
+# name that is not set is logged by name and the run proceeds without it. One
+# shared set for every run, read once at startup (a change needs a restart).
+# Refused at boot if any entry is ANSINA_-prefixed (the agent never receives
+# Ansina's own API token, Brain key or S3 keys) or also appears in
+# inherit_env_names. Scope a GitHub token to the repos OpenCode works on and
+# keep it away from the ansina repo.
+secret_env_names = []
+
 # Bounds every real call out to the `opencode` binary this section's own
 # preflight makes (--version, debug config) -- never touches the network
 # itself.

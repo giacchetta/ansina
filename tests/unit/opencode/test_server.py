@@ -1044,6 +1044,28 @@ async def test_build_syncs_skills_into_the_workspace_before_spawning(
         await server.stop()
 
 
+def test_build_warns_by_name_when_a_secret_env_name_is_unset(
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    db: Database,
+) -> None:
+    settings = _settings(tmp_cwd, monkeypatch)
+    opencode = OpencodeSettings.model_validate(
+        {**settings.opencode.model_dump(), "secret_env_names": ("MULTICA_TOKEN",)}
+    )
+    settings = settings.model_copy(update={"opencode": opencode})
+    monkeypatch.delenv("MULTICA_TOKEN", raising=False)
+
+    with caplog.at_level(logging.WARNING):
+        server = _build(db, settings, which=lambda _name: "/opt/bin/opencode")
+
+    assert server is not None
+    record = next(r for r in caplog.records if "secret_env_names" in r.message)
+    assert record.__dict__["variable"] == "MULTICA_TOKEN"
+
+
 def test_build_warns_by_name_when_an_mcp_credential_variable_is_unset(
     clean_env: None,
     tmp_cwd: Path,

@@ -1612,6 +1612,52 @@ def test_opencode_inherit_env_names_accepts_a_safe_name(
     assert settings.opencode.inherit_env_names == ("CUSTOM_PROXY",)
 
 
+def test_opencode_secret_env_names_defaults_to_empty(
+    clean_env: None, tmp_cwd: Path
+) -> None:
+    assert load_settings().opencode.secret_env_names == ()
+
+
+def test_opencode_secret_env_names_accepts_token_shaped_names(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "ANSINA_OPENCODE__SECRET_ENV_NAMES", '["MULTICA_TOKEN", "GITHUB_TOKEN"]'
+    )
+
+    settings = load_settings()
+
+    assert settings.opencode.secret_env_names == ("MULTICA_TOKEN", "GITHUB_TOKEN")
+
+
+@pytest.mark.parametrize(
+    "ansina_name", ["ANSINA_SECURITY__API_TOKEN", "ansina_brain__api_key"]
+)
+def test_opencode_secret_env_names_rejects_an_ansina_name(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, ansina_name: str
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__SECRET_ENV_NAMES", f'["{ansina_name}"]')
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.secret_env_names" in str(exc_info.value)
+
+
+def test_opencode_a_name_in_both_env_lists_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__INHERIT_ENV_NAMES", '["CUSTOM_PROXY"]')
+    monkeypatch.setenv("ANSINA_OPENCODE__SECRET_ENV_NAMES", '["CUSTOM_PROXY"]')
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    message = str(exc_info.value)
+    assert "CUSTOM_PROXY" in message
+    assert "inherit_env_names" in message
+
+
 def test_opencode_workspace_inside_an_ansina_checkout_is_rejected(
     clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

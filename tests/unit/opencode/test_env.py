@@ -16,6 +16,7 @@ from ansina.opencode.env import (
     ENV_OPENCODE_CONFIG_CONTENT,
     build_opencode_env,
     unset_mcp_secret_names,
+    unset_secret_env_names,
 )
 from ansina.opencode.workspace import isolated_home
 
@@ -27,6 +28,7 @@ def _settings(
     provider_api_key_env: str = "",
     provider_api_key: str | None = None,
     inherit_env_names: tuple[str, ...] = (),
+    secret_env_names: tuple[str, ...] = (),
 ) -> Settings:
     """See `tests/unit/opencode/test_workspace.py`'s own `_settings` docstring
     for why `telemetry`/`opencode` are passed as complete model instances.
@@ -38,6 +40,7 @@ def _settings(
         provider_api_key_env=provider_api_key_env,
         provider_api_key=SecretStr(provider_api_key) if provider_api_key else None,
         inherit_env_names=inherit_env_names,
+        secret_env_names=secret_env_names,
     )
     return Settings(telemetry=TelemetrySettings(enabled=True), opencode=opencode)
 
@@ -263,3 +266,79 @@ def test_unset_mcp_secret_names_defaults_to_the_process_environment(
     monkeypatch.setenv("MULTICA_TOKEN", "set-now-0123456789")
 
     assert unset_mcp_secret_names(settings) == ()
+
+
+# --- [opencode] secret_env_names: credentials handed over on purpose --------------
+
+
+def test_build_opencode_env_forwards_each_listed_secret(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, secret_env_names=("MULTICA_TOKEN", "GITHUB_TOKEN"))
+    base_env = {
+        "MULTICA_TOKEN": "multica-secret-value-123",
+        "GITHUB_TOKEN": "github-secret-value-456",
+        "OTHER_TOKEN": "not-listed-789",
+        "ANSINA_SECURITY__API_TOKEN": "ansina-own-secret",
+    }
+
+    env = build_opencode_env(settings, base_env=base_env)
+
+    assert env["MULTICA_TOKEN"] == "multica-secret-value-123"
+    assert env["GITHUB_TOKEN"] == "github-secret-value-456"
+    assert "OTHER_TOKEN" not in env
+    assert not [name for name in env if name.startswith("ANSINA_")]
+
+
+def test_build_opencode_env_never_puts_a_listed_secret_in_the_config(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path, secret_env_names=("MULTICA_TOKEN",))
+
+    env = build_opencode_env(
+        settings, base_env={"MULTICA_TOKEN": "multica-secret-value-123"}
+    )
+
+    assert "multica-secret-value-123" not in env[ENV_OPENCODE_CONFIG_CONTENT]
+
+
+def test_build_opencode_env_registers_a_listed_secret_for_redaction(
+    tmp_path: Path,
+) -> None:
+    clear_secrets()
+    settings = _settings(tmp_path, secret_env_names=("MULTICA_TOKEN",))
+
+    build_opencode_env(settings, base_env={"MULTICA_TOKEN": "multica-secret-value-123"})
+
+    assert redact("echoed multica-secret-value-123 here") == "echoed *** here"
+    clear_secrets()
+
+
+def test_build_opencode_env_skips_an_unset_or_empty_listed_secret(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path, secret_env_names=("MULTICA_TOKEN", "GITHUB_TOKEN"))
+
+    env = build_opencode_env(settings, base_env={"GITHUB_TOKEN": ""})
+
+    assert "MULTICA_TOKEN" not in env
+    assert "GITHUB_TOKEN" not in env
+
+
+def test_unset_secret_env_names_lists_names_never_values(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, secret_env_names=("MULTICA_TOKEN", "GITHUB_TOKEN"))
+
+    unset = unset_secret_env_names(settings, base_env={"GITHUB_TOKEN": "x" * 20})
+
+    assert unset == ("MULTICA_TOKEN",)
+
+
+def test_unset_secret_env_names_defaults_to_the_process_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path, secret_env_names=("MULTICA_TOKEN",))
+    monkeypatch.delenv("MULTICA_TOKEN", raising=False)
+
+    assert unset_secret_env_names(settings) == ("MULTICA_TOKEN",)
+
+    monkeypatch.setenv("MULTICA_TOKEN", "set-now-0123456789")
+
+    assert unset_secret_env_names(settings) == ()
