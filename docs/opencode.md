@@ -112,13 +112,17 @@ allow for an executor with real `bash`/`edit` reach.
   listing an enabled server is consent to its tools, so the renderer adds
   `"<name>_*": "allow"` to `permission` (OpenCode names an MCP tool
   `<server>_<tool>`; `<name>` is limited to `[A-Za-z0-9][A-Za-z0-9_-]*` so it can
-  never widen the glob). A disabled or unconfigured server gets no rule and stays
+  never widen the glob) and, once, `"execute": "allow"`: OpenCode v2 reaches MCP
+  tools through its Code Mode `execute` tool, which the deny floor would otherwise
+  hide from the model (so a connected server would offer it nothing). `execute`
+  only orchestrates calls; each one is still checked under its own
+  `<server>_<tool>` action. A disabled or unconfigured server gets no rule and stays
   behind the `"*": "deny"` floor. This is a deliberate softening of
   deny-by-default for MCP only: a configured server's tools run without a
   per-call gate, so the detection layer is the Heart's tool-name/denial signals
   and the `kind=opencode/` telemetry. An operator-named deny in
-  `[opencode.permission] additional` (e.g. `"multica_delete*" = "deny"`) is
-  emitted after the allow and still wins. Changing the set, or a token in `.env`,
+  `[opencode.permission] additional` (e.g. `"multica_delete*" = "deny"`, or
+  `execute = "deny"` to switch MCP off) is emitted after the allow and still wins. Changing the set, or a token in `.env`,
   takes an Ansina restart (config and environment are snapshotted when the server
   is built). Check what OpenCode actually loaded with `GET /api/mcp` on the
   supervised server (status `connected` / `needs_auth` / `failed`).
@@ -212,6 +216,19 @@ daemon, writes a file into the workspace, submits a prompt that forces a `read` 
 call, and checks that the run succeeded, that `tool_call_count` is at least 1, that the
 telemetry lines landed, and — after a clean daemon stop — that no `opencode serve` is
 left behind and nothing listens on the server port or on 49374.
+
+For `[opencode.mcp]`, `make opencode-mcp-smoke` (or `make remote-opencode-mcp` for the
+Mac Mini) needs a real model as well: OpenCode offers MCP tools to the model only when
+its permission set allows Code Mode's `execute`, so a server that `GET /api/mcp` shows
+as `connected` can still be useless. It configures two fake MCP servers (a stdio one
+fed a secret through `environment`, an HTTP one that returns 401 without the
+`Authorization` header built from a second secret), submits a run that must call a
+tool of each, and checks that both results reached telemetry, that the HTTP server saw
+the right header on `tools/call`, that the stdio server got its secret and no
+`ANSINA_*` variable, and that neither secret appears in telemetry, the daemon log or
+SQLite. The model and key come from the same `ansina.toml`/`.env` the service uses;
+the remote form runs from a throwaway `git worktree` so a daemon already running from
+the host's checkout is never disturbed.
 
 Every classified event is recorded (`RunEvent.type`/`raw_type`/`payload` — `payload`
 truncated to `[opencode] max_event_bytes` and redacted). `RunEventType` has only the

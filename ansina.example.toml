@@ -685,8 +685,11 @@ server_startup_timeout_seconds = 30.0
 # literal under a name like *_TOKEN/Authorization, or a template naming an
 # ANSINA_* variable is a startup error.
 # CONFIGURED = ALLOWED: listing an enabled server is consent to its tools, so
-# "<name>_*" = "allow" is added to the permission block for you. Deny one tool of a
-# server with [opencode.permission] additional = { "<name>_<tool>" = "deny" }.
+# "<name>_*" = "allow" is added to the permission block for you, plus a single
+# "execute" = "allow" (OpenCode v2 reaches MCP tools through its Code Mode `execute`
+# tool; without it the model is never offered them). Deny one tool of a server with
+# [opencode.permission] additional = { "<name>_<tool>" = "deny" }; `execute` = "deny"
+# there switches MCP off.
 # Changing this needs an Ansina restart.
 #
 # [opencode.mcp.multica]

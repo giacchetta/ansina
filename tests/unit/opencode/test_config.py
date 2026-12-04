@@ -346,6 +346,7 @@ def test_render_omits_mcp_block_and_rules_when_none_is_configured(
 
     assert "mcp" not in rendered
     assert not [key for key in rendered["permission"] if key.endswith("_*")]
+    assert "execute" not in rendered["permission"]
 
 
 def test_render_emits_servers_verbatim_in_opencodes_own_shape(tmp_path: Path) -> None:
@@ -406,6 +407,19 @@ def test_render_allows_each_enabled_servers_tools_and_nothing_else(
     assert "other_*" not in permission
 
 
+def test_render_allows_execute_once_before_the_server_rules(tmp_path: Path) -> None:
+    """OpenCode offers MCP tools only through Code Mode's `execute`, which the
+    deny floor otherwise hides (found on a real v2.1.4 with a real model).
+    """
+    settings = _mcp_settings(tmp_path, {"multica": _LOCAL, "gh": _REMOTE})
+
+    keys = list(render_opencode_config(settings)["permission"])
+
+    assert render_opencode_config(settings)["permission"]["execute"] == "allow"
+    assert keys.count("execute") == 1
+    assert keys.index("execute") < keys.index("multica_*") < keys.index("gh_*")
+
+
 def test_render_disabled_server_is_emitted_but_allowed_nothing(tmp_path: Path) -> None:
     settings = _mcp_settings(
         tmp_path, {"multica": {**_LOCAL, "enabled": False}, "gh": _REMOTE}
@@ -418,17 +432,29 @@ def test_render_disabled_server_is_emitted_but_allowed_nothing(tmp_path: Path) -
     assert rendered["permission"]["gh_*"] == "allow"
 
 
+def test_render_allows_nothing_when_every_server_is_disabled(tmp_path: Path) -> None:
+    settings = _mcp_settings(tmp_path, {"multica": {**_LOCAL, "enabled": False}})
+
+    permission = render_opencode_config(settings)["permission"]
+
+    assert "execute" not in permission
+    assert "multica_*" not in permission
+
+
 def test_render_mcp_rules_come_before_additional_so_a_deny_there_wins(
     tmp_path: Path,
 ) -> None:
     settings = _mcp_settings(
-        tmp_path, {"multica": _LOCAL}, additional={"multica_delete*": "deny"}
+        tmp_path,
+        {"multica": _LOCAL},
+        additional={"multica_delete*": "deny", "execute": "deny"},
     )
 
-    keys = list(render_opencode_config(settings)["permission"])
+    permission = render_opencode_config(settings)["permission"]
 
-    assert keys.index("multica_*") < keys.index("multica_delete*")
-    assert keys[-1] == "multica_delete*"
+    assert list(permission)[-1] == "multica_delete*"
+    # `additional` re-sets `execute` in place: the operator's deny replaces the allow.
+    assert permission["execute"] == "deny"
 
 
 def test_render_mcp_output_holds_no_secret_value(

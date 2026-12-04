@@ -207,6 +207,29 @@ remote-opencode-tail: ## Tail the current/last remote opencode smoke run's log
 remote-opencode-attach: ## Attach to the live opencode smoke tmux session on the remote host (interactive)
 	scripts/remote-opencode.sh attach
 
+# `make opencode-mcp-smoke` is the real-MODEL check for `[opencode.mcp]`: the same
+# daemon-plus-real-opencode boot as `opencode-smoke`, with two fake MCP servers (one
+# stdio fed a secret, one HTTP demanding an Authorization header) configured, and a
+# run that must call a tool of each. Needs `opencode`, a reachable model and its key
+# (`ansina.toml` + `.env`), so it stays out of `check`/`check-all`.
+# `remote-opencode-mcp` runs it on the remote host from a throwaway `git worktree`
+# (never touching that host's main checkout, unlike `remote-opencode`).
+.PHONY: opencode-mcp-smoke
+opencode-mcp-smoke: ## Real-model check of [opencode.mcp]: both fake MCP servers' tools must be called (requires opencode, a model + its key)
+	scripts/opencode-mcp-smoke.sh
+
+.PHONY: remote-opencode-mcp
+remote-opencode-mcp: ## [Remote host] Run the real-model MCP smoke from a throwaway worktree of the pushed branch (see .envrc)
+	scripts/remote-opencode-mcp.sh run $(ARGS)
+
+.PHONY: remote-opencode-mcp-tail
+remote-opencode-mcp-tail: ## Tail the current/last remote MCP smoke run's log
+	scripts/remote-opencode-mcp.sh tail
+
+.PHONY: remote-opencode-mcp-attach
+remote-opencode-mcp-attach: ## Attach to the live MCP smoke tmux session on the remote host (interactive)
+	scripts/remote-opencode-mcp.sh attach
+
 # Issue #83: launchd service on the Mac Mini. `scripts/install-service.sh` is
 # human-run with sudo (never from here); this target only reads state. Needs a real
 # launchd and a running daemon, so it stays out of `check`/`check-all`.

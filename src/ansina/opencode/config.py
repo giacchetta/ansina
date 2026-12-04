@@ -208,13 +208,24 @@ def _render_mcp_permissions(settings: Settings) -> dict[str, str]:
     `<server>_<tool>`, and `OpencodeSettings` restricts `<name>` to characters that
     cannot widen the glob. A disabled server offers no tools and is allowed
     nothing; a server that is not configured has no rule at all, so it stays
-    behind the `"*"` deny floor.
+    behind the `"*": "deny"` floor.
+
+    `"execute": "allow"` comes first, and only when at least one server is
+    enabled. Verified against a real v2.1.4 with a real model: OpenCode exposes MCP
+    tools through its Code Mode `execute` tool, and drops `execute` from the tool
+    list when the permission floor denies it — so without this rule a connected
+    server's tools are never offered to the model, whatever the `<name>_*` rules say.
+    `execute` only orchestrates calls: each MCP call is still permission-checked
+    under its own `<server>_<tool>` action, so an unconfigured server stays
+    unreachable. (A per-server `codemode = false` did not expose direct tools in
+    the same testing, so it is not used.)
     """
-    return {
-        f"{name}_*": "allow"
-        for name, server in settings.opencode.mcp.items()
-        if server.enabled
-    }
+    enabled = [name for name, server in settings.opencode.mcp.items() if server.enabled]
+    if not enabled:
+        return {}
+    rules = {"execute": "allow"}
+    rules.update({f"{name}_*": "allow" for name in enabled})
+    return rules
 
 
 def render_opencode_config(settings: Settings) -> dict[str, Any]:
