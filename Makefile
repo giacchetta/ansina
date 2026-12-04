@@ -230,6 +230,28 @@ remote-opencode-mcp-tail: ## Tail the current/last remote MCP smoke run's log
 remote-opencode-mcp-attach: ## Attach to the live MCP smoke tmux session on the remote host (interactive)
 	scripts/remote-opencode-mcp.sh attach
 
+# `make opencode-denylist-smoke` is the real-model check for `[opencode.permission]
+# bash = "denylist"` (issue #95): allowed commands (make/uv/git) must run, floor-denied
+# ones (sudo/ssh) must be refused with a visible denial. Needs `opencode`, a reachable
+# model and its key (neither CI leg has them). `remote-opencode-denylist` runs it on the
+# remote host from a throwaway `git worktree` of HEAD with the LOCAL uncommitted changes
+# overlaid, so it works before anything is committed or pushed.
+.PHONY: opencode-denylist-smoke
+opencode-denylist-smoke: ## Real-model check of bash = "denylist": allowed commands run, floor-denied ones are refused (requires opencode, a model + its key)
+	scripts/opencode-denylist-smoke.sh
+
+.PHONY: remote-opencode-denylist
+remote-opencode-denylist: ## [Remote host] Run the real-model denylist smoke from a throwaway worktree of HEAD + local changes (see .envrc)
+	scripts/remote-opencode-denylist.sh run $(ARGS)
+
+.PHONY: remote-opencode-denylist-tail
+remote-opencode-denylist-tail: ## Tail the current/last remote denylist smoke run's log
+	scripts/remote-opencode-denylist.sh tail
+
+.PHONY: remote-opencode-denylist-attach
+remote-opencode-denylist-attach: ## Attach to the live denylist smoke tmux session on the remote host (interactive)
+	scripts/remote-opencode-denylist.sh attach
+
 # Issue #83: launchd service on the Mac Mini. `scripts/install-service.sh` is
 # human-run with sudo (never from here); this target only reads state. Needs a real
 # launchd and a running daemon, so it stays out of `check`/`check-all`.

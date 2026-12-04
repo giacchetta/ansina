@@ -911,6 +911,14 @@ def _repo_root_named(start: Path, name: str) -> Path | None:
     return None
 
 
+def running_checkout_root() -> Path | None:
+    """The ansina checkout this running code lives in (the deploy location for the
+    service), or `None` when it is not run from one (e.g. an installed wheel). Walks
+    up from this very file, deliberately not `Path.cwd()`.
+    """
+    return _repo_root_named(Path(__file__).resolve(), _ANSINA_PROJECT_NAME)
+
+
 def _ansina_checkout_conflicts(field: str, directory: Path) -> list[str]:
     """Problems (empty when none) with `directory` overlapping an ansina checkout,
     in either direction, for the `[opencode]` directory settings that are handed to
@@ -931,7 +939,7 @@ def _ansina_checkout_conflicts(field: str, directory: Path) -> list[str]:
             f"{field}: {directory} is, or is inside, an ansina checkout — point "
             "it at a directory with no ansina source in it or above it"
         )
-    this_repo_root = _repo_root_named(Path(__file__).resolve(), _ANSINA_PROJECT_NAME)
+    this_repo_root = running_checkout_root()
     if this_repo_root is not None and this_repo_root.is_relative_to(directory):
         problems.append(
             f"{field}: {directory} contains this running ansina checkout "
@@ -948,10 +956,11 @@ class OpencodePermissionSettings(BaseModel):
 
     Ansina's own typed vocabulary, not OpenCode's: `edit`/`bash` are
     `"deny"`/`"allow"`/one Ansina-defined confinement mode (`"workspace"`,
-    `"allowlist"`) rather than OpenCode's raw glob-map shape — `opencode.config`
-    is what translates this into OpenCode's own `{"*": ..., "<glob>": ...}`
-    object. Every other key is plain `"allow"`/`"deny"`. `"ask"` is
-    unrepresentable by construction anywhere in this model — a headless
+    `"allowlist"`, `"denylist"`) rather than OpenCode's raw glob-map shape —
+    `opencode.config` is what translates this into OpenCode's own
+    `{"*": ..., "<glob>": ...}` object. Every other key is plain
+    `"allow"`/`"deny"`. `"ask"` is unrepresentable by construction anywhere in
+    this model — a headless
     `--auto` run has nobody to answer a prompt, so an `"ask"` value would hang
     until the timeout rather than fail fast; `additional` (below) is typed the
     same restrictive way for the identical reason.
@@ -962,6 +971,14 @@ class OpencodePermissionSettings(BaseModel):
     — forward-compatible with a new OpenCode permission kind the same way
     `heart.triage`'s `other` event-type fallback is forward-compatible with a
     new OpenCode *event* kind.
+
+    `bash = "denylist"` (issue #95) is the broad-shell mode: everything is allowed
+    except the built-in floor (`ansina.opencode.config.bash_deny_floor`, mandatory
+    and not configurable away) plus any `bash_deny` globs, which only ever **add** to
+    that floor. It is best-effort, not a sandbox: the real boundaries are the OS
+    user without sudo, workspace confinement and OpenCode's `external_directory`
+    check. `bash_allowlist`/`bash_denylist` belong to the `"allowlist"` mode and are
+    ignored here.
     """
 
     model_config = _MODEL_CONFIG
@@ -969,7 +986,7 @@ class OpencodePermissionSettings(BaseModel):
     default: Literal["allow", "deny"] = "deny"
     read: Literal["allow", "deny"] = "allow"
     edit: Literal["deny", "allow", "workspace"] = "workspace"
-    bash: Literal["deny", "allow", "allowlist"] = "allowlist"
+    bash: Literal["deny", "allow", "allowlist", "denylist"] = "allowlist"
     bash_allowlist: tuple[str, ...] = (
         "git status*",
         "git diff*",
@@ -986,10 +1003,27 @@ class OpencodePermissionSettings(BaseModel):
         "ssh *",
         "git push*",
     )
+    bash_deny: tuple[str, ...] = ()
     webfetch: Literal["allow", "deny"] = "deny"
     websearch: Literal["allow", "deny"] = "deny"
     external_directory: Literal["allow", "deny"] = "deny"
     additional: Mapping[str, Literal["allow", "deny"]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _denylist_floor_cannot_be_overridden(self) -> OpencodePermissionSettings:
+        """`additional` is emitted last and replaces a same-named key, so naming
+        `bash` (or OpenCode v2's `shell` spelling of it) there would swap the whole
+        denylist, floor included, for a plain value.
+        """
+        if self.bash == "denylist":
+            clashes = sorted({"bash", "shell"} & set(self.additional))
+            if clashes:
+                raise ValueError(
+                    f"additional may not name {', '.join(clashes)} when bash = "
+                    '"denylist": it would replace the mandatory deny floor — add '
+                    "globs to bash_deny instead"
+                )
+        return self
 
 
 # Refused in `inherit_env_names` below — Ansina's own settings-env namespace,

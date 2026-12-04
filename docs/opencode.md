@@ -141,10 +141,23 @@ allow for an executor with real `bash`/`edit` reach.
   supervised server (status `connected` / `needs_auth` / `failed`).
 - **A deny-by-default permission block** (`[opencode.permission]`) — `"*": "deny"` is
   always the floor; `edit`/`bash` are Ansina's own typed modes (`workspace`/
-  `allowlist`), translated into OpenCode's native glob-map shape by
+  `allowlist`/`denylist`), translated into OpenCode's native glob-map shape by
   `ansina.opencode.config`. `"ask"` is unrepresentable anywhere in this section by
   construction — a headless `--auto` run has nobody to answer a prompt, so an `"ask"`
   value would hang a real run until its own timeout.
+- **A broad shell with a mandatory denylist** (`bash = "denylist"`) — for work that
+  needs more than a handful of commands: `"*": "allow"` first, then a built-in floor,
+  then your `bash_deny` globs, all denies, so each one wins (last match wins). The
+  floor is not a setting and `bash_deny` only adds to it: `sudo*`/`su *`/`doas*`,
+  `launchctl*`/`systemctl*`, `rm -rf /*` and `rm -rf ~*`, `chmod -R*`/`chown*`,
+  `curl*|*sh*`/`wget*|*sh*`/`*| bash*`/`*| sh*`, `ssh*`/`scp*`, and any command
+  naming the ansina checkout the daemon runs from. `make`, `uv`, `git` (including
+  `git push`: repository scope is the token's job, not a glob's) and `multica`
+  run. A denied command fails with a visible permission denial. **This is
+  best-effort, not a sandbox** — a shell has endless ways round a pattern; the real
+  boundaries are the OS user having no sudo, workspace confinement and OpenCode's
+  `external_directory` check. `additional` may not name `bash`/`shell` in this mode
+  (it would replace the floor).
 - **An explicit env allow-list** (`ansina.opencode.env.build_opencode_env`) — only
   `PATH`/`TMPDIR` are inherited unfiltered; everything else (the provider API key,
   operator-named `inherit_env_names` entries) is named explicitly. Any

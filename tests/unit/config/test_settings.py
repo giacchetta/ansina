@@ -1449,6 +1449,7 @@ def test_opencode_defaults(clean_env: None, tmp_cwd: Path) -> None:
         "ssh *",
         "git push*",
     )
+    assert permission.bash_deny == ()
     assert permission.webfetch == "deny"
     assert permission.websearch == "deny"
     assert permission.external_directory == "deny"
@@ -1563,6 +1564,39 @@ def test_opencode_permission_env_vars_round_trip(
     assert permission.websearch == "allow"
     assert permission.external_directory == "allow"
     assert permission.additional == {"glob": "allow", "grep": "deny"}
+
+
+def test_opencode_bash_denylist_mode_and_bash_deny_load_from_env(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__BASH", "denylist")
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__BASH_DENY", '["npm publish*"]')
+
+    permission = load_settings().opencode.permission
+
+    assert permission.bash == "denylist"
+    assert permission.bash_deny == ("npm publish*",)
+
+
+@pytest.mark.parametrize("key", ["bash", "shell"])
+def test_opencode_bash_denylist_refuses_additional_naming_bash(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__BASH", "denylist")
+    monkeypatch.setenv(
+        "ANSINA_OPENCODE__PERMISSION__ADDITIONAL", f'{{"{key}": "allow"}}'
+    )
+
+    with pytest.raises(ConfigError, match="mandatory deny floor"):
+        load_settings()
+
+
+def test_opencode_additional_may_name_bash_outside_denylist_mode(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__PERMISSION__ADDITIONAL", '{"bash": "deny"}')
+
+    assert load_settings().opencode.permission.additional == {"bash": "deny"}
 
 
 def test_opencode_provider_api_key_in_toml_file_rejected(

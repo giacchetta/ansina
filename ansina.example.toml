@@ -746,14 +746,24 @@ read = "allow"
 # edits to inside workspace_dir above and nowhere else.
 edit = "workspace"
 
-# Running shell commands -- deny|allow|allowlist. "allowlist" (the default)
+# Running shell commands -- deny|allow|allowlist|denylist. "allowlist" (the default)
 # renders the deny floor, then every bash_allowlist glob below, then every
 # bash_denylist glob LAST -- OpenCode's own documented bash/edit glob-map
 # precedence is "last matching rule wins," so a denylist glob always beats an
 # overlapping allowlist one, never the reverse.
+#
+# "denylist" is the broad-shell mode for real work: everything is allowed except a
+# built-in floor (sudo/su/doas, launchctl/systemctl, rm -rf / and ~, chmod -R,
+# chown, curl|sh pipes, ssh/scp, and any command naming this ansina checkout) that
+# cannot be configured away. bash_deny only ADDS globs to that floor; bash_allowlist
+# and bash_denylist are ignored in this mode. `git push` stays allowed (the token's
+# scope is the boundary). Best-effort only -- the real boundaries are an OS user
+# without sudo, workspace confinement and the external_directory check below.
 bash = "allowlist"
 bash_allowlist = ["git status*", "git diff*", "git log*", "ls*", "cat*", "rg*"]
 bash_denylist = ["rm *", "sudo *", "curl *", "wget *", "ssh *", "git push*"]
+# bash = "denylist"
+# bash_deny = ["npm publish*"]
 
 # Fetching/searching the web, and reaching outside workspace_dir -- each
 # allow|deny.

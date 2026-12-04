@@ -25,10 +25,12 @@ own documented precedence for `bash`/`edit`'s glob-map values is "rules are
 evaluated by pattern match, with the last matching rule winning" — so `"*"`
 (the deny floor) is always emitted first, then every allowlist glob, then
 every denylist glob *last*, so an overlapping denylist entry always beats an
-allowlist one rather than the reverse. `render_opencode_config` returns a
-plain `dict`, so this order survives into `OPENCODE_CONFIG_CONTENT` via
-`json.dumps`'s own default `sort_keys=False` — a sorted re-ordering would
-silently change which glob rule wins.
+allowlist one rather than the reverse. `bash = "denylist"` (issue #95) is the same
+rule turned round: `"*": "allow"` first, then the mandatory `BASH_DENY_FLOOR` (and
+the running checkout's path), then the operator's `bash_deny` globs, all denies.
+`render_opencode_config` returns a plain `dict`, so this order survives into
+`OPENCODE_CONFIG_CONTENT` via `json.dumps`'s own default `sort_keys=False` — a
+sorted re-ordering would silently change which glob rule wins.
 
 `_render_provider()` (issue #14) is the custom-provider block for OpenCode's
 own driving model, when `[opencode] provider_base_url` is set — i.e. when that
@@ -69,10 +71,38 @@ from __future__ import annotations
 
 from typing import Any
 
-from ansina.config.settings import OpencodeMcpServerSettings, Settings
+from ansina.config.settings import (
+    OpencodeMcpServerSettings,
+    Settings,
+    running_checkout_root,
+)
 
 _SCHEMA_URL = "https://opencode.ai/config.json"
 _CUSTOM_PROVIDER_ID = "ansina"
+
+# The mandatory floor of `bash = "denylist"` (issue #95): not a setting, so no
+# configuration can remove an entry — `[opencode.permission] bash_deny` only adds.
+# Best-effort globs over the command string (a shell has endless ways round any
+# pattern); the real boundaries are the OS user without sudo, workspace confinement
+# and OpenCode's `external_directory` check. `git push` is deliberately absent:
+# repository scope is the token's job, not a glob's.
+BASH_DENY_FLOOR: tuple[str, ...] = (
+    "sudo*",
+    "su *",
+    "doas*",
+    "launchctl*",
+    "systemctl*",
+    "rm -rf /*",
+    "rm -rf ~*",
+    "chmod -R*",
+    "chown*",
+    "curl*|*sh*",
+    "wget*|*sh*",
+    "*| bash*",
+    "*| sh*",
+    "ssh*",
+    "scp*",
+)
 
 
 def _render_glob_permission(
@@ -86,6 +116,31 @@ def _render_glob_permission(
     for glob in allowlist:
         rendered[glob] = "allow"
     for glob in denylist:
+        rendered[glob] = "deny"
+    return rendered
+
+
+def bash_deny_floor() -> tuple[str, ...]:
+    """`BASH_DENY_FLOOR` plus any command naming the ansina checkout this daemon runs
+    from (the deploy location for the service), so the agent cannot read or touch
+    Ansina's own source and `.env` through the shell either.
+    """
+    root = running_checkout_root()
+    if root is None:
+        return BASH_DENY_FLOOR
+    return (*BASH_DENY_FLOOR, f"*{root}*")
+
+
+def _render_denylist_bash_permission(
+    *, extra_denies: tuple[str, ...]
+) -> dict[str, str]:
+    """`"*": "allow"` first, then the mandatory floor, then the operator's own
+    `bash_deny` globs *last* (last match wins, so every deny beats the blanket
+    allow). The operator's globs are only ever appended: an entry equal to a floor
+    one is the same key, still a deny, so nothing here can turn a floor entry off.
+    """
+    rendered: dict[str, str] = {"*": "allow"}
+    for glob in (*bash_deny_floor(), *extra_denies):
         rendered[glob] = "deny"
     return rendered
 
@@ -133,6 +188,8 @@ def _render_bash_permission(settings: Settings) -> str | dict[str, str]:
     mode = permission.bash
     if mode in ("deny", "allow"):
         return mode
+    if mode == "denylist":
+        return _render_denylist_bash_permission(extra_denies=permission.bash_deny)
     # "allowlist": the deny floor, then the configured allow/deny globs.
     return _render_glob_permission(
         allowlist=permission.bash_allowlist, denylist=permission.bash_denylist

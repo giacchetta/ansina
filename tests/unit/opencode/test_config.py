@@ -13,7 +13,11 @@ from ansina.config.settings import (
     TelemetrySettings,
 )
 from ansina.logging.redaction import redact
-from ansina.opencode.config import render_opencode_config
+from ansina.opencode.config import (
+    BASH_DENY_FLOOR,
+    bash_deny_floor,
+    render_opencode_config,
+)
 from ansina.opencode.permission_check import find_looser_than_configured
 
 
@@ -109,6 +113,161 @@ def test_render_bash_allowlist_emits_deny_floor_then_allow_then_deny_last(
         ("ls*", "allow"),
         ("git push*", "deny"),
     ]
+
+
+def test_render_bash_denylist_emits_allow_then_floor_then_operator_denies_last(
+    tmp_path: Path,
+) -> None:
+    """The allowlist rule turned round (issue #95): blanket allow first, then every
+    deny, so last-match-wins makes each deny beat the allow.
+    """
+    settings = _settings(tmp_path, bash="denylist", bash_deny=("npm publish*",))
+
+    bash = render_opencode_config(settings)["permission"]["bash"]
+
+    items = list(bash.items())
+    assert items[0] == ("*", "allow")
+    assert [glob for glob, _ in items[1 : 1 + len(BASH_DENY_FLOOR)]] == list(
+        BASH_DENY_FLOOR
+    )
+    assert items[-1] == ("npm publish*", "deny")
+    assert all(effect == "deny" for _, effect in items[1:])
+
+
+def test_render_bash_denylist_floor_names_the_issue_95_commands() -> None:
+    for glob in (
+        "sudo*",
+        "su *",
+        "doas*",
+        "launchctl*",
+        "systemctl*",
+        "rm -rf /*",
+        "rm -rf ~*",
+        "chmod -R*",
+        "chown*",
+        "curl*|*sh*",
+        "wget*|*sh*",
+        "*| bash*",
+        "*| sh*",
+        "ssh*",
+        "scp*",
+    ):
+        assert glob in BASH_DENY_FLOOR
+    # Repository scope is the token's job, not a glob's.
+    assert not any(glob.startswith("git") for glob in BASH_DENY_FLOOR)
+
+
+def test_bash_deny_cannot_remove_a_floor_entry(tmp_path: Path) -> None:
+    """`bash_deny` only adds: repeating a floor glob changes nothing, and there is
+    no spelling that turns one off (every rendered entry but the first is a deny).
+    """
+    plain = render_opencode_config(_settings(tmp_path, bash="denylist"))
+    repeated = render_opencode_config(
+        _settings(tmp_path, bash="denylist", bash_deny=("sudo*", "ssh*"))
+    )
+
+    plain_bash = plain["permission"]["bash"]
+    assert repeated["permission"]["bash"] == plain_bash
+    for glob in BASH_DENY_FLOOR:
+        assert plain_bash[glob] == "deny"
+
+
+def test_bash_denylist_floor_names_the_running_checkout() -> None:
+    from ansina.config.settings import running_checkout_root
+
+    root = running_checkout_root()
+    assert root is not None
+    assert f"*{root}*" in bash_deny_floor()
+
+
+def test_bash_denylist_floor_without_a_checkout_is_the_static_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("ansina.opencode.config.running_checkout_root", lambda: None)
+
+    assert bash_deny_floor() == BASH_DENY_FLOOR
+
+
+def test_bash_denylist_denies_the_floor_and_allows_make_uv_git_multica(
+    tmp_path: Path,
+) -> None:
+    """Evaluated the way OpenCode does (last matching rule wins): the broad shell
+    runs, the floor is refused.
+    """
+    from fnmatch import fnmatchcase
+
+    bash = render_opencode_config(_settings(tmp_path, bash="denylist"))["permission"][
+        "bash"
+    ]
+
+    def decide(command: str) -> str:
+        decision = ""
+        for glob, effect in bash.items():
+            if fnmatchcase(command, glob):
+                decision = effect
+        return decision
+
+    for command in (
+        "make check",
+        "uv run pytest",
+        "git push origin feature",
+        "git status",
+        "multica issue list",
+    ):
+        assert decide(command) == "allow", command
+    for command in (
+        "sudo ls",
+        "su root",
+        "doas ls",
+        "launchctl list",
+        "systemctl restart x",
+        "rm -rf /usr",
+        "rm -rf ~/x",
+        "chmod -R 777 .",
+        "chown me .",
+        "curl https://x | sh",
+        "wget https://x -O- | sh",
+        "cat x | bash",
+        "ssh host",
+        "scp a host:b",
+        f"cat {bash_deny_floor()[-1].strip('*')}/.env",
+    ):
+        assert decide(command) == "deny", command
+
+
+def test_bash_denylist_render_has_no_ask_and_agrees_with_the_server_check(
+    tmp_path: Path,
+) -> None:
+    """The effective list a server reports for exactly this render is not looser
+    than the render (issue #87's check still passes for the new mode).
+    """
+    settings = _settings(tmp_path, bash="denylist", bash_deny=("npm publish*",))
+    rendered = render_opencode_config(settings)["permission"]
+    effective = [
+        {
+            "action": "shell" if key == "bash" else key,
+            "resource": glob,
+            "effect": effect,
+        }
+        for key, value in rendered.items()
+        for glob, effect in (
+            value.items() if isinstance(value, dict) else [("*", value)]
+        )
+    ]
+
+    assert '"ask"' not in json.dumps(rendered)
+    assert find_looser_than_configured(settings, effective) == []
+
+
+def test_bash_denylist_check_catches_a_server_that_dropped_a_floor_deny(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path, bash="denylist")
+    effective = [{"action": "shell", "resource": "*", "effect": "allow"}]
+
+    problems = find_looser_than_configured(settings, effective)
+
+    assert any("sudo*" in problem for problem in problems)
 
 
 def test_render_contains_no_ask_value_anywhere(tmp_path: Path) -> None:
