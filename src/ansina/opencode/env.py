@@ -44,8 +44,10 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 
 from ansina.config.settings import Settings
+from ansina.logging.redaction import register_secret
 from ansina.opencode.config import render_opencode_config
 from ansina.opencode.workspace import isolated_home
 
@@ -82,4 +84,37 @@ def build_opencode_env(
     for name in opencode.inherit_env_names:
         if name in base:
             env[name] = base[name]
+    env.update(_mcp_secret_env(settings, base))
     return env
+
+
+def _mcp_secret_env(settings: Settings, base: Mapping[str, str]) -> dict[str, str]:
+    """The credentials the configured MCP servers' `{env:VARNAME}` templates name,
+    copied from Ansina's own environment (where the service's `.env` put them) into
+    the child's, and **only** those: a listed server is consent to exactly the
+    variables it references. Each value is registered with `ansina.logging.
+    redaction` so a tool or command that echoes it into an event or telemetry line
+    comes out as `***`. A name that is not set is left out (see
+    `unset_mcp_secret_names`).
+    """
+    forwarded: dict[str, str] = {}
+    for name in settings.opencode.mcp_secret_env_names:
+        value = base.get(name)
+        if value:
+            forwarded[name] = value
+            register_secret(value)
+    return forwarded
+
+
+def unset_mcp_secret_names(
+    settings: Settings, *, base_env: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
+    """Referenced MCP variables with no (or an empty) value in `base_env`, for the
+    caller to warn about by **name** (never a value): OpenCode substitutes an empty
+    string for an unset `{env:...}`, so that server would run without its
+    credential.
+    """
+    base = os.environ if base_env is None else base_env
+    return tuple(
+        name for name in settings.opencode.mcp_secret_env_names if not base.get(name)
+    )

@@ -42,6 +42,7 @@ from pydantic_settings import (
 from pydantic_settings.exceptions import SettingsError
 
 from ansina.errors import ConfigurationError
+from ansina.logging.redaction import redact
 
 _ENV_PREFIX = "ANSINA_"
 _DEFAULT_CONFIG_FILE = Path("ansina.toml")
@@ -1015,6 +1016,144 @@ def _looks_unsafe_to_inherit(name: str) -> bool:
     return any(pattern.search(name) for pattern in _INHERIT_ENV_SECRET_SHAPED_PATTERNS)
 
 
+# `[opencode.mcp.<name>]` — the name becomes the prefix of every tool the server
+# offers (`<name>_<tool>`), and the renderer's allow rule is the glob `<name>_*`,
+# so it is restricted to the characters OpenCode leaves alone when it builds a tool
+# name. That also keeps a glob metacharacter (`*`, `?`, `[`) out of the rule: a name
+# of `*` must never become "allow every tool".
+_MCP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# OpenCode's own `{env:VARNAME}` template: the rendered config names the variable,
+# the value stays in the child's environment.
+_MCP_ENV_REF = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+# A header whose name suggests it carries a credential (`Authorization`,
+# `X-Api-Key`, `Cookie`, ...): its value must come from a template.
+_SECRET_HEADER_NAME = re.compile(
+    r"auth|token|secret|key|cookie|password|credential", re.IGNORECASE
+)
+
+
+def _check_not_secret_shaped(field: str, value: str) -> None:
+    """Refuse a literal that `ansina.logging.redaction` would mask (a vendor token
+    prefix, `token=...`, a bearer value, a registered secret): that shape in a
+    committed-to-disk TOML is a credential, and it would be emitted verbatim into
+    `OPENCODE_CONFIG_CONTENT`.
+    """
+    if redact(value) != value:
+        raise ValueError(
+            f"{field} looks like a credential — secrets never go in the TOML; "
+            "pass it through an environment variable instead"
+        )
+
+
+def _check_mcp_value(field: str, value: str, *, secret_name: bool) -> None:
+    """One `environment`/`headers` value. A value carrying an `{env:VARNAME}`
+    template is fine (e.g. `Bearer {env:TOKEN}`) provided the text around it is not
+    itself secret-shaped and the variable is not one of Ansina's own (`ANSINA_*`: the
+    agent never receives Ansina's API token, Brain key or S3 keys). A value with no
+    template must not sit under a secret-shaped name, and must not look like one.
+    """
+    references = _MCP_ENV_REF.findall(value)
+    for name in references:
+        if name.upper().startswith(_INHERIT_ENV_FORBIDDEN_PREFIX):
+            raise ValueError(
+                f"{field} references {name}: an {_INHERIT_ENV_FORBIDDEN_PREFIX}* "
+                "variable is Ansina's own and is never handed to OpenCode"
+            )
+    if references:
+        _check_not_secret_shaped(field, _MCP_ENV_REF.sub("", value))
+        return
+    if secret_name:
+        raise ValueError(
+            f"{field} is a secret-shaped name with a literal value — use the "
+            "{env:VARNAME} template so the value stays out of the TOML"
+        )
+    _check_not_secret_shaped(field, value)
+
+
+class OpencodeMcpServerSettings(BaseModel):
+    """`[opencode.mcp.<name>]` — one MCP server handed to OpenCode, mirroring
+    OpenCode's own `mcp` config (issue #92). Ansina knows nothing about any server:
+    `ansina.opencode.config.render_opencode_config` emits these verbatim.
+
+    `type = "local"` needs a non-empty `command` argv list (and may carry
+    `environment`); `type = "remote"` needs an `http(s)` `url` (and may carry
+    `headers`, e.g. for auth). OpenCode's `environment` is local-only and `headers`
+    remote-only, so the other combination is refused.
+
+    Secrets never go in the TOML. An `environment`/`headers` value carries either
+    OpenCode's `{env:VARNAME}` template (the only way to carry a credential: the
+    rendered config names the variable, never the value; `Bearer {env:TOKEN}` is
+    fine) or is a plain non-secret literal; a secret-shaped name with a literal
+    value, or any secret-shaped literal in `environment`/`headers`/`command`/`url`,
+    is a load error. A template may not name an `ANSINA_*` variable. The referenced
+    names (`OpencodeSettings.mcp_secret_env_names`) are what Ansina copies from its
+    own environment into the child's — a listed server is consent to those, and
+    nothing else is forwarded.
+
+    Configured means allowed: listing a server is the operator's consent to its
+    tools, so the renderer adds the matching allow rule (`<name>_*`) itself — a
+    deliberate softening of deny-by-default for MCP (see `docs/opencode.md`).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: Literal["local", "remote"]
+    command: tuple[str, ...] = ()
+    url: str = ""
+    enabled: bool = True
+    environment: Mapping[str, str] = Field(default_factory=dict)
+    headers: Mapping[str, str] = Field(default_factory=dict)
+
+    @property
+    def env_references(self) -> frozenset[str]:
+        """Every variable name an `environment`/`headers` template refers to."""
+        return frozenset(
+            name
+            for value in (*self.environment.values(), *self.headers.values())
+            for name in _MCP_ENV_REF.findall(value)
+        )
+
+    @model_validator(mode="after")
+    def _validate_shape(self) -> OpencodeMcpServerSettings:
+        if self.type == "local":
+            if not self.command or not all(part.strip() for part in self.command):
+                raise ValueError(
+                    "type = 'local' needs a non-empty command (an argv list of "
+                    "non-empty strings)"
+                )
+            if self.url:
+                raise ValueError("type = 'local' takes no url")
+            if self.headers:
+                raise ValueError("type = 'local' takes no headers")
+        else:
+            if not self.url.startswith(("http://", "https://")):
+                raise ValueError("type = 'remote' needs an http:// or https:// url")
+            if self.command:
+                raise ValueError("type = 'remote' takes no command")
+            if self.environment:
+                raise ValueError("type = 'remote' takes no environment")
+        return self
+
+    @model_validator(mode="after")
+    def _refuse_secret_shaped_values(self) -> OpencodeMcpServerSettings:
+        for index, part in enumerate(self.command):
+            _check_not_secret_shaped(f"command[{index}]", part)
+        _check_not_secret_shaped("url", self.url)
+        if "@" in self.url.split("//", 1)[-1].split("/", 1)[0]:
+            raise ValueError("url must not carry credentials (user:pass@host)")
+        for key, value in self.environment.items():
+            _check_mcp_value(
+                f"environment.{key}", value, secret_name=_looks_unsafe_to_inherit(key)
+            )
+        for key, value in self.headers.items():
+            _check_mcp_value(
+                f"headers.{key}",
+                value,
+                secret_name=bool(_SECRET_HEADER_NAME.search(key)),
+            )
+        return self
+
+
 class OpencodeSettings(BaseModel):
     """`[opencode]` — the confined OpenCode workspace/config/env foundation for
     M9's "Hands" executor, consumed by issue #74's `ansina.opencode`.
@@ -1090,6 +1229,10 @@ class OpencodeSettings(BaseModel):
     # `~/.config/opencode`, so this is how a skill reaches a run. Unset or `""`
     # means none (nothing is synced and nothing in the workspace is touched).
     skills_dir: Path | None = None
+    # Operator-configured MCP servers, `[opencode.mcp.<name>]` (issue #92), emitted
+    # verbatim into OpenCode's own `mcp` config. Each listed server's tools are
+    # allowed automatically (configured = allowed); nothing else is.
+    mcp: Mapping[str, OpencodeMcpServerSettings] = Field(default_factory=dict)
     # The env var name (inside the *child's* environment) that names the
     # provider API key — e.g. "ANTHROPIC_API_KEY". Empty means "no key passed."
     provider_api_key_env: str = ""
@@ -1239,6 +1382,37 @@ class OpencodeSettings(BaseModel):
         if not isinstance(value, str | Path):
             raise ValueError("opencode.skills_dir must be a path")
         return Path(value).expanduser().resolve()
+
+    @property
+    def mcp_secret_env_names(self) -> tuple[str, ...]:
+        """The environment variables the enabled MCP servers' `{env:...}` templates
+        name, sorted: what `ansina.opencode.env.build_opencode_env` copies from
+        Ansina's own environment into the child's. A disabled server's references
+        are not forwarded (it runs nothing).
+        """
+        return tuple(
+            sorted(
+                {
+                    name
+                    for server in self.mcp.values()
+                    if server.enabled
+                    for name in server.env_references
+                }
+            )
+        )
+
+    @field_validator("mcp")
+    @classmethod
+    def _validate_mcp_names(
+        cls, value: Mapping[str, OpencodeMcpServerSettings]
+    ) -> Mapping[str, OpencodeMcpServerSettings]:
+        rejected = [name for name in value if not _MCP_NAME_PATTERN.match(name)]
+        if rejected:
+            raise ValueError(
+                "opencode.mcp server names must match [A-Za-z0-9][A-Za-z0-9_-]* "
+                f"(the name prefixes the tool names) — rejected: {', '.join(rejected)}"
+            )
+        return value
 
     @field_validator("inherit_env_names")
     @classmethod
@@ -1669,13 +1843,20 @@ class Settings(BaseSettings):
         )
 
 
+# `[opencode.mcp.<name>]` is rejected *because* a value may be a secret, and its
+# validation error's `input` is the whole server table — so the report never echoes
+# anything under it (the message names the field, never the value).
+_MCP_LOC_PREFIX = ("opencode", "mcp")
+
+
 def _format_validation_error(
     exc: ValidationError, secret_paths: set[tuple[str, ...]]
 ) -> str:
     problems = []
     for error in exc.errors():
         loc = tuple(str(part) for part in error["loc"])
-        value = "***" if loc in secret_paths else error.get("input")
+        masked = loc in secret_paths or loc[:2] == _MCP_LOC_PREFIX
+        value = "***" if masked else error.get("input")
         problems.append(
             f"{_format_loc(loc)}: {error['msg']} "
             f"(set via {_env_var_name(loc)} or {_toml_location(loc)} in "

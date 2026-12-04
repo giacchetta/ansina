@@ -4,13 +4,17 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from ansina.config.settings import (
     OpencodePermissionSettings,
     OpencodeSettings,
     Settings,
     TelemetrySettings,
 )
+from ansina.logging.redaction import redact
 from ansina.opencode.config import render_opencode_config
+from ansina.opencode.permission_check import find_looser_than_configured
 
 
 def _settings(tmp_path: Path, **permission_overrides: Any) -> Settings:
@@ -310,3 +314,178 @@ def test_render_is_deterministic_across_repeated_calls(tmp_path: Path) -> None:
     assert render_opencode_config(first_settings) == render_opencode_config(
         first_settings
     )
+
+
+# --- [opencode.mcp.<name>] / issue #92 --------------------------------------------
+
+
+def _mcp_settings(tmp_path: Path, mcp: dict[str, Any], **permission: Any) -> Settings:
+    opencode = OpencodeSettings.model_validate(
+        {
+            "enabled": True,
+            "workspace_dir": tmp_path / "workspace",
+            "mcp": mcp,
+            "permission": OpencodePermissionSettings(**permission),
+        }
+    )
+    return Settings(telemetry=TelemetrySettings(enabled=True), opencode=opencode)
+
+
+_LOCAL = {
+    "type": "local",
+    "command": ["multica-mcp", "--stdio"],
+    "environment": {"MULTICA_TOKEN": "{env:MULTICA_TOKEN}", "LOG_LEVEL": "info"},
+}
+_REMOTE = {"type": "remote", "url": "https://mcp.example.test/sse"}
+
+
+def test_render_omits_mcp_block_and_rules_when_none_is_configured(
+    tmp_path: Path,
+) -> None:
+    rendered = render_opencode_config(_mcp_settings(tmp_path, {}))
+
+    assert "mcp" not in rendered
+    assert not [key for key in rendered["permission"] if key.endswith("_*")]
+
+
+def test_render_emits_servers_verbatim_in_opencodes_own_shape(tmp_path: Path) -> None:
+    rendered = render_opencode_config(
+        _mcp_settings(tmp_path, {"multica": _LOCAL, "gh": _REMOTE})
+    )
+
+    assert rendered["mcp"] == {
+        "multica": {
+            "type": "local",
+            "command": ["multica-mcp", "--stdio"],
+            "enabled": True,
+            "environment": {
+                "MULTICA_TOKEN": "{env:MULTICA_TOKEN}",
+                "LOG_LEVEL": "info",
+            },
+        },
+        "gh": {
+            "type": "remote",
+            "url": "https://mcp.example.test/sse",
+            "enabled": True,
+        },
+    }
+    assert list(rendered["mcp"]) == ["multica", "gh"]
+
+
+def test_render_mcp_block_sits_between_provider_and_permission(tmp_path: Path) -> None:
+    settings = Settings(
+        telemetry=TelemetrySettings(enabled=True),
+        opencode=OpencodeSettings.model_validate(
+            {
+                "enabled": True,
+                "workspace_dir": tmp_path / "workspace",
+                "provider_base_url": "https://gw.example.test/v1",
+                "mcp": {"multica": _LOCAL},
+            }
+        ),
+    )
+
+    assert list(render_opencode_config(settings)) == [
+        "$schema",
+        "provider",
+        "mcp",
+        "permission",
+    ]
+
+
+def test_render_allows_each_enabled_servers_tools_and_nothing_else(
+    tmp_path: Path,
+) -> None:
+    settings = _mcp_settings(tmp_path, {"multica": _LOCAL, "gh": _REMOTE})
+
+    permission = render_opencode_config(settings)["permission"]
+
+    assert permission["multica_*"] == "allow"
+    assert permission["gh_*"] == "allow"
+    assert permission["*"] == "deny"
+    assert "other_*" not in permission
+
+
+def test_render_disabled_server_is_emitted_but_allowed_nothing(tmp_path: Path) -> None:
+    settings = _mcp_settings(
+        tmp_path, {"multica": {**_LOCAL, "enabled": False}, "gh": _REMOTE}
+    )
+
+    rendered = render_opencode_config(settings)
+
+    assert rendered["mcp"]["multica"]["enabled"] is False
+    assert "multica_*" not in rendered["permission"]
+    assert rendered["permission"]["gh_*"] == "allow"
+
+
+def test_render_mcp_rules_come_before_additional_so_a_deny_there_wins(
+    tmp_path: Path,
+) -> None:
+    settings = _mcp_settings(
+        tmp_path, {"multica": _LOCAL}, additional={"multica_delete*": "deny"}
+    )
+
+    keys = list(render_opencode_config(settings)["permission"])
+
+    assert keys.index("multica_*") < keys.index("multica_delete*")
+    assert keys[-1] == "multica_delete*"
+
+
+def test_render_mcp_output_holds_no_secret_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The variable's *value* exists in the process environment; the serialized
+    config must name the variable and nothing more.
+    """
+    monkeypatch.setenv("MULTICA_TOKEN", "s3cr3t-value-0123456789abcdef")
+    settings = _mcp_settings(tmp_path, {"multica": _LOCAL})
+
+    rendered_json = json.dumps(render_opencode_config(settings))
+
+    assert "s3cr3t-value-0123456789abcdef" not in rendered_json
+    assert "{env:MULTICA_TOKEN}" in rendered_json
+    assert redact(rendered_json) == rendered_json
+
+
+def test_render_with_mcp_is_deterministic(tmp_path: Path) -> None:
+    settings = _mcp_settings(tmp_path, {"multica": _LOCAL, "gh": _REMOTE})
+
+    assert json.dumps(render_opencode_config(settings)) == json.dumps(
+        render_opencode_config(settings)
+    )
+
+
+def test_a_rendered_mcp_allow_is_not_looser_than_configured(tmp_path: Path) -> None:
+    """The server-side permission check must not read Ansina's own MCP allow rule
+    as a loosening: the rules it reports back are the ones we rendered.
+    """
+    settings = _mcp_settings(tmp_path, {"multica": _LOCAL})
+    effective = [
+        {
+            "action": "shell" if key == "bash" else key,
+            "resource": glob,
+            "effect": effect,
+        }
+        for key, value in render_opencode_config(settings)["permission"].items()
+        for glob, effect in (
+            value.items() if isinstance(value, dict) else [("*", value)]
+        )
+    ]
+
+    assert find_looser_than_configured(settings, effective) == []
+
+
+def test_render_emits_remote_headers_verbatim_as_templates(tmp_path: Path) -> None:
+    remote = {
+        **_REMOTE,
+        "headers": {"Authorization": "Bearer {env:MULTICA_TOKEN}", "X-Team": "ops"},
+    }
+
+    rendered = render_opencode_config(_mcp_settings(tmp_path, {"multica": remote}))
+
+    assert rendered["mcp"]["multica"] == {
+        "type": "remote",
+        "url": "https://mcp.example.test/sse",
+        "enabled": True,
+        "headers": {"Authorization": "Bearer {env:MULTICA_TOKEN}", "X-Team": "ops"},
+    }

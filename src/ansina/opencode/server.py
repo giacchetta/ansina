@@ -75,7 +75,7 @@ from ansina.config.settings import Settings
 from ansina.dev.sidecar import SupervisedProcess
 from ansina.errors import OpencodeServerPortInUseError
 from ansina.logging import get_logger
-from ansina.opencode.env import build_opencode_env
+from ansina.opencode.env import build_opencode_env, unset_mcp_secret_names
 from ansina.opencode.permission_check import check_server_permissions
 from ansina.opencode.proctree import (
     IdentityLookup,
@@ -493,6 +493,11 @@ def build_opencode_server(
             extra={"reason": f"opencode binary {opencode.binary!r} not found on PATH"},
         )
         return None
+    for name in unset_mcp_secret_names(settings):
+        logger.warning(
+            f"{_LOG_LABEL}: an MCP server's credential variable is not set",
+            extra={"variable": name},
+        )
     workspace: Path = opencode.workspace_dir
     password = password_factory()
     # The password goes in the child's environment only (never argv, never a

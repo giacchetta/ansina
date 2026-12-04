@@ -669,6 +669,36 @@ server_port = 4096
 # retried with backoff). Its shutdown grace window is shutdown_timeout_seconds.
 server_startup_timeout_seconds = 30.0
 
+# MCP servers handed to OpenCode, one [opencode.mcp.<name>] table each, mirroring
+# OpenCode's own `mcp` config and emitted verbatim into the generated config
+# (Ansina knows nothing about any server). The name may use letters, digits, "_"
+# and "-" only: it prefixes the server's tool names (<name>_<tool>).
+#   type    "local" (needs `command`, an argv list; may set `environment`) or
+#           "remote" (needs an http(s) `url`; may set `headers`, e.g. for auth).
+#   enabled true by default; false keeps the entry but offers no tools.
+# SECRETS NEVER GO HERE: put the value in the service's `.env` (e.g.
+# MULTICA_TOKEN=...) and reference it with OpenCode's {env:VARNAME} template, alone
+# or inside a value ("Bearer {env:MULTICA_TOKEN}"). The generated config names the
+# variable, never the value, and Ansina copies exactly the variables named here
+# from its own environment into the OpenCode child (a variable that is not set is
+# logged by name and that server runs without it). A secret-shaped literal, a
+# literal under a name like *_TOKEN/Authorization, or a template naming an
+# ANSINA_* variable is a startup error.
+# CONFIGURED = ALLOWED: listing an enabled server is consent to its tools, so
+# "<name>_*" = "allow" is added to the permission block for you. Deny one tool of a
+# server with [opencode.permission] additional = { "<name>_<tool>" = "deny" }.
+# Changing this needs an Ansina restart.
+#
+# [opencode.mcp.multica]
+# type = "remote"
+# url = "https://multica.example.com/mcp"
+# headers = { Authorization = "Bearer {env:MULTICA_TOKEN}" }
+#
+# [opencode.mcp.local-tool]
+# type = "local"
+# command = ["some-mcp", "--stdio"]
+# environment = { SOME_TOKEN = "{env:SOME_TOKEN}" }
+
 [opencode.permission]
 # The deny-by-default permission block rendered into the generated
 # opencode.json (and, as defense in depth, into the OPENCODE_CONFIG_CONTENT

@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -2005,3 +2006,248 @@ def test_opencode_server_settings_override_via_env(
 
     assert settings.opencode.server_port == 5055
     assert settings.opencode.server_startup_timeout_seconds == 12.5
+
+
+# --- [opencode.mcp.<name>] / issue #92 ---------------------------------------------
+
+
+def _opencode_with_mcp(mcp: dict[str, Any]) -> OpencodeSettings:
+    """Raw-dict entry point, so tests can pass malformed servers."""
+    return OpencodeSettings.model_validate({"mcp": mcp})
+
+
+def test_opencode_mcp_defaults_to_none() -> None:
+    assert OpencodeSettings().mcp == {}
+
+
+def test_opencode_mcp_loads_from_toml(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "ansina.toml").write_text(
+        "[opencode.mcp.multica]\n"
+        'type = "local"\n'
+        'command = ["multica-mcp", "--stdio"]\n'
+        'environment = { MULTICA_TOKEN = "{env:MULTICA_TOKEN}", LOG_LEVEL = "info" }\n'
+        "[opencode.mcp.gh]\n"
+        'type = "remote"\n'
+        'url = "https://mcp.example.test/sse"\n'
+        "enabled = false\n"
+    )
+
+    mcp = load_settings().opencode.mcp
+
+    assert mcp["multica"].command == ("multica-mcp", "--stdio")
+    assert mcp["multica"].enabled is True
+    assert mcp["multica"].environment["MULTICA_TOKEN"] == "{env:MULTICA_TOKEN}"
+    assert mcp["gh"].url == "https://mcp.example.test/sse"
+    assert mcp["gh"].enabled is False
+
+
+@pytest.mark.parametrize("name", ["*", "a*", "a b", "a.b", "-a", "a?", "", "a/b"])
+def test_opencode_mcp_rejects_a_name_that_could_widen_the_allow_glob(
+    name: str,
+) -> None:
+    with pytest.raises(ValueError, match="server names must match"):
+        _opencode_with_mcp({name: {"type": "remote", "url": "https://x.test/"}})
+
+
+@pytest.mark.parametrize("name", ["multica", "gh-2", "Multica_Board", "9lives"])
+def test_opencode_mcp_accepts_a_plain_name(name: str) -> None:
+    settings = _opencode_with_mcp({name: {"type": "remote", "url": "https://x.test/"}})
+
+    assert name in settings.mcp
+
+
+@pytest.mark.parametrize(
+    ("server", "message"),
+    [
+        ({"type": "stdio"}, "local"),
+        ({"type": "local"}, "non-empty command"),
+        ({"type": "local", "command": ["  "]}, "non-empty command"),
+        ({"type": "local", "command": ["x"], "url": "https://x.test/"}, "no url"),
+        ({"type": "remote"}, "http:// or https://"),
+        ({"type": "remote", "url": "ftp://x.test/"}, "http:// or https://"),
+        (
+            {"type": "remote", "url": "https://x.test/", "command": ["x"]},
+            "no command",
+        ),
+        (
+            {"type": "remote", "url": "https://x.test/", "environment": {"A": "b"}},
+            "no environment",
+        ),
+        ({"type": "local", "command": ["x"], "extra": 1}, "extra"),
+    ],
+)
+def test_opencode_mcp_rejects_a_malformed_server(
+    server: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _opencode_with_mcp({"s": server})
+
+
+@pytest.mark.parametrize(
+    ("server", "message"),
+    [
+        (
+            {"type": "local", "command": ["x"], "environment": {"MY_TOKEN": "abc"}},
+            "secret-shaped name",
+        ),
+        (
+            {"type": "local", "command": ["x"], "environment": {"A_API_KEY": "abc"}},
+            "secret-shaped name",
+        ),
+        (
+            {
+                "type": "local",
+                "command": ["x"],
+                "environment": {"NOTE": "ghp_" + "a1B2c3D4e5F6g7H8i9"},
+            },
+            "environment.NOTE looks like a credential",
+        ),
+        (
+            {"type": "local", "command": ["x", "--token=abc123def456"]},
+            r"command\[1\] looks like a credential",
+        ),
+        (
+            {"type": "remote", "url": "https://x.test/sse?api_key=abc123def456"},
+            "url looks like a credential",
+        ),
+        (
+            {"type": "remote", "url": "https://user:pw@x.test/sse"},
+            "must not carry credentials",
+        ),
+    ],
+)
+def test_opencode_mcp_rejects_a_secret_shaped_value(
+    server: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _opencode_with_mcp({"s": server})
+
+
+def test_opencode_mcp_accepts_an_env_template_for_a_secret_shaped_name() -> None:
+    settings = _opencode_with_mcp(
+        {
+            "s": {
+                "type": "local",
+                "command": ["x"],
+                "environment": {"GH_TOKEN": "{env:GITHUB_TOKEN}"},
+            }
+        }
+    )
+
+    assert settings.mcp["s"].environment["GH_TOKEN"] == "{env:GITHUB_TOKEN}"
+
+
+def test_opencode_mcp_secret_in_toml_is_a_startup_error(
+    clean_env: None, tmp_cwd: Path
+) -> None:
+    (tmp_cwd / "ansina.toml").write_text(
+        "[opencode.mcp.s]\n"
+        'type = "local"\n'
+        'command = ["x"]\n'
+        'environment = { GITHUB_TOKEN = "literal-value" }\n'
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.mcp.s" in str(exc_info.value)
+    assert "GITHUB_TOKEN" in str(exc_info.value)
+    assert "literal-value" not in str(exc_info.value)
+    assert "got '***'" in str(exc_info.value)
+
+
+_REMOTE_URL = "https://mcp.example.test/sse"
+
+
+def test_opencode_mcp_remote_accepts_headers_built_from_templates() -> None:
+    settings = _opencode_with_mcp(
+        {
+            "s": {
+                "type": "remote",
+                "url": _REMOTE_URL,
+                "headers": {
+                    "Authorization": "Bearer {env:MULTICA_TOKEN}",
+                    "X-Api-Key": "{env:OTHER_KEY}",
+                    "X-Team": "ops",
+                },
+            }
+        }
+    )
+
+    assert settings.mcp["s"].headers["X-Team"] == "ops"
+
+
+def test_opencode_mcp_local_takes_no_headers() -> None:
+    with pytest.raises(ValueError, match="no headers"):
+        _opencode_with_mcp(
+            {"s": {"type": "local", "command": ["x"], "headers": {"X-A": "b"}}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("headers", "message"),
+    [
+        ({"Authorization": "Bearer abc123def456ghi"}, "secret-shaped name"),
+        ({"X-Api-Key": "abc"}, "secret-shaped name"),
+        ({"Cookie": "a=b"}, "secret-shaped name"),
+        ({"X-Note": "ghp_" + "a1B2c3D4e5F6g7H8i9"}, "looks like a credential"),
+        (
+            {"Authorization": "ghp_" + "a1B2c3D4e5F6g7H8i9 {env:T}"},
+            "looks like a credential",
+        ),
+        ({"Authorization": "Bearer {env:ANSINA_SECURITY__API_TOKEN}"}, "ANSINA_"),
+        ({"Authorization": "Bearer {env:ansina_x}"}, "ANSINA_"),
+    ],
+)
+def test_opencode_mcp_rejects_an_unsafe_header(
+    headers: dict[str, str], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _opencode_with_mcp(
+            {"s": {"type": "remote", "url": _REMOTE_URL, "headers": headers}}
+        )
+
+
+def test_opencode_mcp_rejects_an_ansina_variable_in_environment() -> None:
+    with pytest.raises(ValueError, match="ANSINA_"):
+        _opencode_with_mcp(
+            {
+                "s": {
+                    "type": "local",
+                    "command": ["x"],
+                    "environment": {"K": "{env:ANSINA_BRAIN__API_KEY}"},
+                }
+            }
+        )
+
+
+def test_opencode_mcp_secret_env_names_come_from_enabled_servers() -> None:
+    settings = _opencode_with_mcp(
+        {
+            "a": {
+                "type": "remote",
+                "url": _REMOTE_URL,
+                "headers": {"Authorization": "Bearer {env:B_TOKEN}"},
+            },
+            "b": {
+                "type": "local",
+                "command": ["x"],
+                "environment": {"K": "{env:A_TOKEN}", "L": "{env:B_TOKEN}", "M": "lit"},
+            },
+            "off": {
+                "type": "remote",
+                "url": _REMOTE_URL,
+                "enabled": False,
+                "headers": {"Authorization": "Bearer {env:C_TOKEN}"},
+            },
+        }
+    )
+
+    assert settings.mcp_secret_env_names == ("A_TOKEN", "B_TOKEN")
+    assert settings.mcp["off"].env_references == frozenset({"C_TOKEN"})
+
+
+def test_opencode_mcp_default_has_no_secret_env_names() -> None:
+    assert OpencodeSettings().mcp_secret_env_names == ()

@@ -91,6 +91,37 @@ allow for an executor with real `bash`/`edit` reach.
   logged, never followed; other skills still sync. Unset leaves the workspace
   untouched. Ansina has no skill-specific logic; what a skill's commands need comes
   from the child's environment.
+- **Operator MCP servers** (`[opencode.mcp.<name>]`, default none) — `type = "local"`
+  (`command` argv list, optional `environment`) or `type = "remote"` (`url`, optional
+  `headers`, e.g. for auth), plus `enabled` (default true), mirroring OpenCode's own
+  `mcp` config and emitted verbatim into the same `OPENCODE_CONFIG_CONTENT`. Ansina
+  knows nothing about any server. **Secrets never go in the TOML, and the way a
+  credential reaches a server is the service's `.env`:** put `MULTICA_TOKEN=...` in
+  `.env` (which the service sources into Ansina's environment) and reference it as
+  `headers = { Authorization = "Bearer {env:MULTICA_TOKEN}" }` or
+  `environment = { MULTICA_TOKEN = "{env:MULTICA_TOKEN}" }`. The rendered config
+  names the variable, never the value, and **Ansina copies exactly the variables the
+  enabled servers' templates name** from its own environment into the OpenCode
+  child's (nothing else; a variable that is not set is logged **by name** and that
+  server runs without it). Each forwarded value is registered with the log/telemetry
+  redactor. At load, a secret-shaped literal in `command`/`url`/`environment`/
+  `headers`, a literal under a secret-shaped name (`*_TOKEN`, `Authorization`,
+  `X-Api-Key`, `Cookie`, ...), credentials in the URL, or a template naming an
+  `ANSINA_*` variable (Ansina's own API token, Brain key, S3 keys) is an error; the
+  error report never echoes values under `opencode.mcp`. **Configured = allowed:**
+  listing an enabled server is consent to its tools, so the renderer adds
+  `"<name>_*": "allow"` to `permission` (OpenCode names an MCP tool
+  `<server>_<tool>`; `<name>` is limited to `[A-Za-z0-9][A-Za-z0-9_-]*` so it can
+  never widen the glob). A disabled or unconfigured server gets no rule and stays
+  behind the `"*": "deny"` floor. This is a deliberate softening of
+  deny-by-default for MCP only: a configured server's tools run without a
+  per-call gate, so the detection layer is the Heart's tool-name/denial signals
+  and the `kind=opencode/` telemetry. An operator-named deny in
+  `[opencode.permission] additional` (e.g. `"multica_delete*" = "deny"`) is
+  emitted after the allow and still wins. Changing the set, or a token in `.env`,
+  takes an Ansina restart (config and environment are snapshotted when the server
+  is built). Check what OpenCode actually loaded with `GET /api/mcp` on the
+  supervised server (status `connected` / `needs_auth` / `failed`).
 - **A deny-by-default permission block** (`[opencode.permission]`) — `"*": "deny"` is
   always the floor; `edit`/`bash` are Ansina's own typed modes (`workspace`/
   `allowlist`), translated into OpenCode's native glob-map shape by

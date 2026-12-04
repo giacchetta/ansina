@@ -54,13 +54,22 @@ admission with `{"type":"provider.no-route","message":"Model unavailable: ..."}`
 before ever reaching the network — the docs' own worked example already showed
 one, but described it only as setting a display name/context limits, which
 undersold how load-bearing it actually is.
+
+`[opencode.mcp.<name>]` (issue #92) is rendered verbatim into OpenCode's own `mcp`
+block (between `provider` and `permission`; absent when none is configured), and
+each enabled server adds one `"<name>_*": "allow"` key to `permission`, after the
+named keys and before `additional`. That is the owner's "configured = allowed"
+decision, a deliberate softening of deny-by-default for MCP only; a server that is
+not configured gets no rule. No secret can reach this output: `environment` values
+and `headers` values are `{env:VARNAME}` templates or non-secret literals
+(enforced at load).
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from ansina.config.settings import Settings
+from ansina.config.settings import OpencodeMcpServerSettings, Settings
 
 _SCHEMA_URL = "https://opencode.ai/config.json"
 _CUSTOM_PROVIDER_ID = "ansina"
@@ -163,6 +172,51 @@ def _render_provider(settings: Settings) -> dict[str, Any] | None:
     return {_CUSTOM_PROVIDER_ID: provider_block}
 
 
+def _render_mcp_server(server: OpencodeMcpServerSettings) -> dict[str, Any]:
+    """One `mcp.<name>` entry in OpenCode's own shape, verbatim: `type`, then
+    `command` (local) or `url` (remote), `enabled`, and `environment` (local) or
+    `headers` (remote) only when there is something to carry. Their values pass
+    through untouched, so a `{env:VARNAME}` template stays a template (the value is
+    never in this dict).
+    """
+    entry: dict[str, Any] = {"type": server.type}
+    if server.type == "local":
+        entry["command"] = list(server.command)
+    else:
+        entry["url"] = server.url
+    entry["enabled"] = server.enabled
+    if server.environment:
+        entry["environment"] = dict(server.environment)
+    if server.headers:
+        entry["headers"] = dict(server.headers)
+    return entry
+
+
+def _render_mcp(settings: Settings) -> dict[str, Any]:
+    """`[opencode.mcp.<name>]` as OpenCode's `mcp` block (issue #92), in the
+    operator's declared order; empty when none are configured.
+    """
+    return {
+        name: _render_mcp_server(server)
+        for name, server in settings.opencode.mcp.items()
+    }
+
+
+def _render_mcp_permissions(settings: Settings) -> dict[str, str]:
+    """Configured = allowed (issue #92's owner decision): each *enabled* server
+    gets one allow rule for its tools, `<name>_*` — OpenCode names an MCP tool
+    `<server>_<tool>`, and `OpencodeSettings` restricts `<name>` to characters that
+    cannot widen the glob. A disabled server offers no tools and is allowed
+    nothing; a server that is not configured has no rule at all, so it stays
+    behind the `"*"` deny floor.
+    """
+    return {
+        f"{name}_*": "allow"
+        for name, server in settings.opencode.mcp.items()
+        if server.enabled
+    }
+
+
 def render_opencode_config(settings: Settings) -> dict[str, Any]:
     """The pure, deterministic rendering `ansina.opencode.env.build_opencode_env`
     embeds into `OPENCODE_CONFIG_CONTENT` and `ansina.opencode.preflight.preflight`
@@ -181,6 +235,9 @@ def render_opencode_config(settings: Settings) -> dict[str, Any]:
         "websearch": permission.websearch,
         "external_directory": permission.external_directory,
     }
+    # Before `additional`, so an operator-named deny there (e.g. one tool of a
+    # configured server) is emitted later and still wins.
+    rendered_permission.update(_render_mcp_permissions(settings))
     # Last, deliberately: an operator-named key here can reach any other
     # OpenCode permission key this model doesn't name explicitly (see
     # `OpencodePermissionSettings.additional`'s own docstring) — appended
@@ -191,5 +248,8 @@ def render_opencode_config(settings: Settings) -> dict[str, Any]:
     provider = _render_provider(settings)
     if provider is not None:
         rendered["provider"] = provider
+    mcp = _render_mcp(settings)
+    if mcp:
+        rendered["mcp"] = mcp
     rendered["permission"] = rendered_permission
     return rendered
