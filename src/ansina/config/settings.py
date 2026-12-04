@@ -1231,6 +1231,12 @@ class OpencodeSettings(BaseModel):
     # `~/.config/opencode`, so this is how a skill reaches a run. Unset or `""`
     # means none (nothing is synced and nothing in the workspace is touched).
     skills_dir: Path | None = None
+    # OpenCode's *own* AGENTS.md (separate from Ansina's): an operator-maintained
+    # file **outside** the workspace and the ansina checkout.
+    # `ansina.opencode.agents_md.sync_agents_md` copies it verbatim to
+    # `<workspace_dir>/AGENTS.md` once per Ansina start, before the supervised
+    # server spawns, and logs its hash. Unset or `""` means none.
+    agents_md_path: Path | None = None
     # Operator-configured MCP servers, `[opencode.mcp.<name>]` (issue #92), emitted
     # verbatim into OpenCode's own `mcp` config. Each listed server's tools are
     # allowed automatically (configured = allowed); nothing else is.
@@ -1394,6 +1400,19 @@ class OpencodeSettings(BaseModel):
             raise ValueError("opencode.skills_dir must be a path")
         return Path(value).expanduser().resolve()
 
+    @field_validator("agents_md_path", mode="before")
+    @classmethod
+    def _resolve_agents_md_path(cls, value: object) -> Path | None:
+        """Same shape as `_resolve_skills_dir`: `None`/`""` mean "none", anything
+        else is `~`-expanded and resolved (following symlinks, so the checks below
+        judge the real location of the file).
+        """
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str | Path):
+            raise ValueError("opencode.agents_md_path must be a path")
+        return Path(value).expanduser().resolve()
+
     @property
     def mcp_secret_env_names(self) -> tuple[str, ...]:
         """The environment variables the enabled MCP servers' `{env:...}` templates
@@ -1510,6 +1529,33 @@ class OpencodeSettings(BaseModel):
                 f"({workspace}) — keep the skills source outside the workspace"
             )
         problems.extend(_ansina_checkout_conflicts("opencode.skills_dir", skills))
+        if problems:
+            raise ConfigError(_render_report(problems))
+        return self
+
+    @model_validator(mode="after")
+    def _validate_agents_md_path(self) -> OpencodeSettings:
+        """`agents_md_path` is copied into the workspace and so is read by the
+        OpenCode child as its rules: it must be a real file, and must not sit inside
+        the workspace (the copy would overwrite its own source, and a file the
+        child's tools can edit is not an operator-owned rule file) nor inside an
+        ansina checkout (OpenCode's rules are never Ansina's own, and the
+        checkout is never reachable by it). Gated on `enabled` and on being set,
+        like the checks above.
+        """
+        path = self.agents_md_path
+        if not self.enabled or path is None:
+            return self
+        problems: list[str] = []
+        if not path.is_file():
+            problems.append(f"opencode.agents_md_path: {path} is not a file")
+        workspace = self.workspace_dir
+        if path.is_relative_to(workspace):
+            problems.append(
+                f"opencode.agents_md_path: {path} is inside opencode.workspace_dir "
+                f"({workspace}) — keep the AGENTS.md source outside the workspace"
+            )
+        problems.extend(_ansina_checkout_conflicts("opencode.agents_md_path", path))
         if problems:
             raise ConfigError(_render_report(problems))
         return self

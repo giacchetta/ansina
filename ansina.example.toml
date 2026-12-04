@@ -559,6 +559,18 @@ isolate_home = true
 # need (a CLI, its token) comes from the child's environment, not from here.
 skills_dir = ""
 
+# OpenCode's OWN AGENTS.md (separate from Ansina's own, which stays human-only):
+# an operator-maintained file, e.g. "~/ansina-opencode-agents.md", that lets the
+# agent branch/commit/push/open PRs on the repos it works on while never
+# reaching Ansina's repo. At Ansina start, before the supervised server spawns, it
+# is copied verbatim to <workspace_dir>/AGENTS.md (OpenCode loads it as project
+# rules) and its SHA-256 is logged, so editing it means restarting Ansina.
+# Refused at boot if it is not a file, is inside workspace_dir, or is inside an
+# ansina checkout. Empty/unset means none: nothing is written. Per-repo AGENTS.md
+# files inside the clones stay the agent's own business. A generic starting point:
+# docs/opencode-agents.example.md.
+agents_md_path = ""
+
 # The env var name (inside the CHILD's own environment, not this file) that
 # carries the provider API key -- e.g. "ANTHROPIC_API_KEY". Empty (the
 # default) means no key is passed at all.

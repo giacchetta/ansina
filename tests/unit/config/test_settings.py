@@ -1931,6 +1931,136 @@ def test_opencode_valid_skills_dir_outside_workspace_and_checkout_loads(
     assert load_settings().opencode.skills_dir == tmp_cwd / "skills"
 
 
+@pytest.mark.parametrize("raw", [None, ""])
+def test_opencode_agents_md_path_unset_or_empty_means_none(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    _enable_opencode(tmp_cwd, monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("ANSINA_OPENCODE__AGENTS_MD_PATH", raw)
+
+    assert load_settings().opencode.agents_md_path is None
+
+
+def test_opencode_agents_md_path_expands_user_home_and_resolves(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_cwd / "home"
+    home.mkdir()
+    (home / "rules.md").write_text("rules", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    _enable_opencode(tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH="~/rules.md")
+
+    assert load_settings().opencode.agents_md_path == (home / "rules.md").resolve()
+
+
+def test_opencode_agents_md_path_accepts_a_path_object(tmp_cwd: Path) -> None:
+    (tmp_cwd / "rules.md").write_text("rules", encoding="utf-8")
+
+    settings = OpencodeSettings(agents_md_path=tmp_cwd / "rules.md")
+
+    assert settings.agents_md_path == (tmp_cwd / "rules.md").resolve()
+
+
+def test_opencode_agents_md_path_rejects_a_non_path_value() -> None:
+    with pytest.raises(ValueError, match="must be a path"):
+        OpencodeSettings(agents_md_path=5)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_opencode_agents_md_path_that_is_not_a_file_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    path = tmp_cwd / "rules"
+    if kind == "directory":
+        path.mkdir()
+    _enable_opencode(tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH=str(path))
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.agents_md_path" in str(exc_info.value)
+    assert "is not a file" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_inside_the_workspace_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "workspace").mkdir()
+    (tmp_cwd / "workspace" / "AGENTS.md").write_text("rules", encoding="utf-8")
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__AGENTS_MD_PATH=str(tmp_cwd / "workspace" / "AGENTS.md"),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.agents_md_path" in str(exc_info.value)
+    assert "is inside opencode.workspace_dir" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_inside_an_ansina_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_cwd / "fake-ansina"
+    fake_checkout.mkdir()
+    (fake_checkout / "pyproject.toml").write_text(
+        '[project]\nname = "ansina"\n', encoding="utf-8"
+    )
+    (fake_checkout / "AGENTS.md").write_text("ansina's own", encoding="utf-8")
+    _enable_opencode(
+        tmp_cwd,
+        monkeypatch,
+        ANSINA_OPENCODE__AGENTS_MD_PATH=str(fake_checkout / "AGENTS.md"),
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "opencode.agents_md_path" in str(exc_info.value)
+    assert "is, or is inside, an ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_symlinked_into_the_checkout_is_rejected(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_cwd / "fake-ansina"
+    fake_checkout.mkdir()
+    (fake_checkout / "pyproject.toml").write_text(
+        '[project]\nname = "ansina"\n', encoding="utf-8"
+    )
+    (fake_checkout / "AGENTS.md").write_text("ansina's own", encoding="utf-8")
+    link = tmp_cwd / "innocent.md"
+    link.symlink_to(fake_checkout / "AGENTS.md")
+    _enable_opencode(tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH=str(link))
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert "is, or is inside, an ansina checkout" in str(exc_info.value)
+
+
+def test_opencode_agents_md_path_checks_are_skipped_when_disabled(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENTS_MD_PATH", str(tmp_cwd / "missing"))
+
+    assert load_settings().opencode.agents_md_path == tmp_cwd / "missing"
+
+
+def test_opencode_valid_agents_md_path_outside_workspace_and_checkout_loads(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_cwd / "rules.md").write_text("rules", encoding="utf-8")
+    _enable_opencode(
+        tmp_cwd, monkeypatch, ANSINA_OPENCODE__AGENTS_MD_PATH=str(tmp_cwd / "rules.md")
+    )
+
+    assert load_settings().opencode.agents_md_path == tmp_cwd / "rules.md"
+
+
 def test_opencode_enabled_without_telemetry_rejected(
     clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

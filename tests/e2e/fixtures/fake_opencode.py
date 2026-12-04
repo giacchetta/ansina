@@ -22,8 +22,8 @@ go through OpenCode's own auto-started background service):
   exits 0 (issue #88's supervised server). It appends one JSON line (`pid`,
   `has_password`, the `OPENCODE_CONFIG_CONTENT` it was spawned with, and
   `skills`: every file under `<cwd>/.opencode/skills` at the moment of spawn, as
-  relative path -> text, so a test can prove what the workspace held *before* the
-  server started) to
+  relative path -> text, and `agents_md`: `<cwd>/AGENTS.md` or null, so a test can
+  prove what the workspace held *before* the server started) to
   `$FAKE_OPENCODE_SERVE_LOG` when set, so a test can prove which config the
   long-lived server really got and kill it by pid. It speaks the routes
   `OpencodeHttpRunner` uses (issue #89), with the framing recorded from a real
@@ -225,6 +225,12 @@ def _skills_in_cwd() -> dict[str, str]:
     }
 
 
+def _agents_md_in_cwd() -> str | None:
+    """The workspace's `AGENTS.md` (the working directory's), or `None`."""
+    path = Path("AGENTS.md")
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
 def _serve(hostname: str, port: int) -> int:
     log_path = os.environ.get("FAKE_OPENCODE_SERVE_LOG")
     if log_path:
@@ -235,6 +241,7 @@ def _serve(hostname: str, port: int) -> int:
                 "config": config,
                 "has_password": bool(os.environ.get("OPENCODE_SERVER_PASSWORD")),
                 "skills": _skills_in_cwd(),
+                "agents_md": _agents_md_in_cwd(),
             }
             log.write(json.dumps(record) + "\n")
     httpd = _NoDnsServer((hostname, port), _ServeHandler)

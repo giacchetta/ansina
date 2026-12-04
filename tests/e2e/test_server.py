@@ -2037,6 +2037,74 @@ def test_skills_dir_is_synced_into_the_workspace_before_the_server_spawns(
         assert records[1]["skills"] == {"keep/SKILL.md": "keep v2"}
 
 
+def test_agents_md_path_is_provisioned_before_the_server_spawns(
+    tmp_path: Path,
+) -> None:
+    """Issue #94 through a real daemon boot: the operator's rules file is in the
+    workspace *when the server is spawned*, verbatim; editing the source and
+    restarting updates it.
+    """
+    server_port = _free_port()
+    source = tmp_path / "rules" / "opencode-agents.md"
+    source.parent.mkdir()
+    source.write_text("# rules v1\n", encoding="utf-8")
+    env = {
+        **_opencode_server_env(tmp_path, server_port),
+        "ANSINA_OPENCODE__AGENTS_MD_PATH": str(source),
+    }
+
+    with _launch_server(tmp_path, env=env) as first:
+        assert _wait_for_ready(first.base_url)["opencode_server"] is True
+        assert _spawn_records(tmp_path)[0]["agents_md"] == "# rules v1\n"
+
+    source.write_text("# rules v2\n", encoding="utf-8")
+
+    with _launch_server(tmp_path, env=env) as second:
+        assert _wait_for_ready(second.base_url)["opencode_server"] is True
+        records = _spawn_records(tmp_path)
+        assert len(records) == 2
+        assert records[1]["agents_md"] == "# rules v2\n"
+
+
+def test_agents_md_path_inside_the_workspace_fails_loudly_at_boot(
+    tmp_path: Path,
+) -> None:
+    """Issue #94: a rules file inside the workspace is refused as a config error
+    before anything binds a port or spawns an `opencode` process.
+    """
+    server_port = _free_port()
+    (tmp_path / "ansina.toml").write_text(
+        f'[server]\nhost = "127.0.0.1"\nport = {_free_port()}\n'
+        f'[database]\npath = "{(tmp_path / "ansina.db").as_posix()}"\n',
+        encoding="utf-8",
+    )
+    env = _opencode_server_env(tmp_path, server_port)
+    workspace = Path(env["ANSINA_OPENCODE__WORKSPACE_DIR"])
+    workspace.mkdir(parents=True, exist_ok=True)
+    inside = workspace / "AGENTS.md"
+    inside.write_text("rules", encoding="utf-8")
+
+    process = subprocess.run(
+        [sys.executable, "-m", "ansina"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            **env,
+            "ANSINA_OPENCODE__AGENTS_MD_PATH": str(inside),
+        },
+        timeout=_STARTUP_TIMEOUT_S,
+    )
+
+    combined = process.stdout + process.stderr
+    assert process.returncode != 0
+    assert "opencode.agents_md_path" in combined
+    assert "is inside opencode.workspace_dir" in combined
+    assert "Traceback" not in combined
+    assert not (tmp_path / "serve.log").exists()
+
+
 def test_skills_dir_overlapping_the_workspace_fails_loudly_at_boot(
     tmp_path: Path,
 ) -> None:

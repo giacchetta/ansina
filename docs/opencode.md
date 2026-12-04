@@ -91,6 +91,19 @@ allow for an executor with real `bash`/`edit` reach.
   logged, never followed; other skills still sync. Unset leaves the workspace
   untouched. Ansina has no skill-specific logic; what a skill's commands need comes
   from the child's environment.
+- **OpenCode's own AGENTS.md** (`[opencode] agents_md_path`, default none) — a rules
+  file of yours, **outside** the workspace and the checkout, that OpenCode loads as
+  project rules. It is deliberately not Ansina's own `AGENTS.md`: yours can let the
+  agent branch, commit, push and open PRs on the repos it works on, while Ansina's
+  repo stays human-only and is never reachable by it. On every Ansina start, before
+  the supervised server spawns, the file is copied byte for byte to
+  `<workspace_dir>/AGENTS.md` and its SHA-256 is logged
+  (`opencode AGENTS.md provisioned`), so you can tell which version a run saw. Edit
+  the source and restart to change it. A path that is not a file, is inside the
+  workspace, or is inside an ansina checkout fails at load. Unset leaves the
+  workspace untouched. One workspace-level file is the default; a clone's own
+  `AGENTS.md` stays the agent's business. A generic starting point:
+  [`opencode-agents.example.md`](opencode-agents.example.md).
 - **Operator MCP servers** (`[opencode.mcp.<name>]`, default none) — `type = "local"`
   (`command` argv list, optional `environment`) or `type = "remote"` (`url`, optional
   `headers`, e.g. for auth), plus `enabled` (default true), mirroring OpenCode's own

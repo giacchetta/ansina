@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
+import pytest
+
 from ansina.config.settings import OpencodeSettings, Settings, TelemetrySettings
-from ansina.opencode.workspace import ensure_workspace, isolated_home
+from ansina.opencode import workspace as workspace_module
+from ansina.opencode.workspace import (
+    ensure_workspace,
+    isolated_home,
+    provision_workspace,
+)
 
 
 def _settings(
@@ -69,3 +77,45 @@ def test_ensure_workspace_is_idempotent(tmp_path: Path) -> None:
     assert first == second
     assert first is not None
     assert first.is_dir()
+
+
+def test_provision_workspace_runs_both_passthroughs(tmp_path: Path) -> None:
+    source = tmp_path / "rules.md"
+    source.write_text("rules", encoding="utf-8")
+    skills = tmp_path / "skills-src"
+    (skills / "demo").mkdir(parents=True)
+    (skills / "demo" / "SKILL.md").write_text("skill", encoding="utf-8")
+    opencode = OpencodeSettings(
+        enabled=True,
+        workspace_dir=tmp_path / "workspace",
+        agents_md_path=source,
+        skills_dir=skills,
+    )
+    settings = Settings(telemetry=TelemetrySettings(enabled=True), opencode=opencode)
+
+    provision_workspace(settings)
+
+    workspace = tmp_path / "workspace"
+    assert (workspace / "AGENTS.md").read_text(encoding="utf-8") == "rules"
+    assert (workspace / ".opencode" / "skills" / "demo" / "SKILL.md").is_file()
+
+
+def test_provision_workspace_one_failure_does_not_stop_the_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = tmp_path / "rules.md"
+    source.write_text("rules", encoding="utf-8")
+    opencode = OpencodeSettings(
+        enabled=True, workspace_dir=tmp_path / "workspace", agents_md_path=source
+    )
+    settings = Settings(telemetry=TelemetrySettings(enabled=True), opencode=opencode)
+
+    def boom(_settings: Settings) -> None:
+        raise RuntimeError("skills exploded")
+
+    monkeypatch.setattr(workspace_module, "sync_skills", boom)
+    with caplog.at_level(logging.ERROR):
+        provision_workspace(settings)
+
+    assert (tmp_path / "workspace" / "AGENTS.md").read_text(encoding="utf-8") == "rules"
+    assert any("skills provisioning failed" in r.message for r in caplog.records)
