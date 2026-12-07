@@ -58,3 +58,15 @@ def test_baseline_matches_the_pre_issue_53_inline_template() -> None:
         "the Brain.\n"
     )
     assert original == PROMPT_VARIANTS["baseline"]
+
+
+def test_agenda_variant_is_strict_plus_the_pending_work_clause() -> None:
+    agenda = PROMPT_VARIANTS["agenda"]
+
+    assert "work is pending" in agenda
+    assert "no work should start now" in agenda
+    # The escalate rule and the output instruction are `strict`'s, verbatim.
+    strict = PROMPT_VARIANTS["strict"]
+    assert strict.split("- escalate:")[1] == agenda.split("- escalate:")[1]
+    # Not the default until its own bench passes.
+    assert DEFAULT_PROMPT_VARIANT == "strict"
