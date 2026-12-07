@@ -732,6 +732,42 @@ timezone = ""
 # command = ["some-mcp", "--stdio"]
 # environment = { SOME_TOKEN = "{env:SOME_TOKEN}" }
 
+[opencode.agenda]
+# The operator's work window and prompt templates for the daily autonomy loop (M12).
+# CONFIGURATION ONLY: nothing here starts a run by itself. Off by default; with
+# enabled = false nothing below is required. The window is read in [opencode]
+# timezone (empty = the host's zone), the same zone that defines the daily session's
+# day. See docs/opencode.md, "Agenda".
+enabled = false
+
+# Days of the week the window applies to: any of mon tue wed thu fri sat sun
+# (lowercase, three letters). At least one.
+work_days = ["mon", "tue", "wed", "thu", "fri"]
+
+# 24-hour "HH:MM" text. work_start is inclusive, work_end exclusive, and
+# work_start must be earlier than work_end (a window cannot cross midnight).
+work_start = "09:00"
+work_end = "18:00"
+
+# Plain text, sent as-is: Ansina never rewrites it and has no idea what any skill
+# or tool it names is -- that is whatever you installed. All three are required when
+# enabled = true, and each must fit [opencode] max_prompt_chars once rendered.
+#
+# Exactly two placeholders exist: {date} (YYYY-MM-DD, in the zone above) and
+# {weekday} (e.g. Monday). Any other "{" or "}" is a load error, so a typo such as
+# {dat} cannot ship; there is no escape, so literal braces cannot be used.
+#
+# kickoff_prompt: sent when the day's session is created.
+# continue_prompt: sent on every later start that day.
+# handoff_prompt: used by the end-of-day handoff run.
+kickoff_prompt = ""
+continue_prompt = ""
+handoff_prompt = ""
+# Example:
+# kickoff_prompt = "It is {weekday} {date}. Use the `daily-plan` skill to pick up today's work."
+# continue_prompt = "Continue today's work ({weekday} {date}) where you left off."
+# handoff_prompt = "The work day ({date}) is ending. Summarize what is done and what is next."
+
 [opencode.permission]
 # The deny-by-default permission block rendered into the generated
 # opencode.json (and, as defense in depth, into the OPENCODE_CONFIG_CONTENT

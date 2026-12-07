@@ -488,6 +488,47 @@ as the `intervention` line in the `kind=opencode/` telemetry stream (reserved by
 issue #76, populated here) — see `docs/ml/corpus-contract.md`'s "Opencode run
 event" family for the full field reference.
 
+## Agenda
+
+`[opencode.agenda]` is the operator's work window and prompt templates for the daily
+autonomy loop. It is **configuration only**: nothing in it starts a run, and with
+`enabled = false` (the default) nothing in it is required.
+
+```toml
+[opencode]
+timezone = "Europe/Madrid"          # the zone the window below is read in
+
+[opencode.agenda]
+enabled = true
+work_days = ["mon", "tue", "wed", "thu", "fri"]
+work_start = "09:00"                # inclusive, 24-hour "HH:MM"
+work_end = "18:00"                  # exclusive; must be later than work_start
+kickoff_prompt = "It is {weekday} {date}. Use the `daily-plan` skill to pick up today's work."
+continue_prompt = "Continue today's work ({weekday} {date}) where you left off."
+handoff_prompt = "The work day ({date}) is ending. Summarize what is done and what is next."
+```
+
+- **The window** is the listed `work_days`, from `work_start` up to (not including)
+  `work_end`, on the wall clock of `[opencode] timezone` (empty = the host's zone).
+  `ansina.opencode.agenda.Agenda.in_work_window(now)` answers it for an aware
+  datetime: the instant is converted to the zone first, so the local weekday counts
+  (late Monday in UTC can already be Tuesday in Tokyo) and a daylight-saving change
+  moves the window with the clock, not with the UTC offset. A window cannot cross
+  midnight.
+- **The prompts** are plain text from `ansina.toml`, never altered by a model, and
+  Ansina has no knowledge of any tool they name: they refer to whatever skill you
+  installed (see `skills_dir`). `kickoff_prompt` is sent when the day's session is
+  created, `continue_prompt` on every later start that day, `handoff_prompt` by the
+  end-of-day handoff run.
+- **Exactly two placeholders**: `{date}` (`YYYY-MM-DD` in the zone) and `{weekday}`
+  (English, e.g. `Monday`). Any other `{` or `}` is a load error, so a typo like
+  `{dat}` cannot ship; there is no escape, so a prompt cannot contain literal braces.
+- **Refused at load** (a `ConfigError` naming the key): a time that is not `"HH:MM"`,
+  an unknown weekday or an empty `work_days`, `work_start` not earlier than
+  `work_end`, an unknown placeholder (checked even while disabled), an empty prompt
+  while `enabled = true`, and a prompt whose longest rendering exceeds
+  `max_prompt_chars`.
+
 ## Config reference
 
 `ansina.example.toml`'s `[opencode]` and `[opencode.permission]` blocks document every

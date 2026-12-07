@@ -1,3 +1,4 @@
+from datetime import time
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ from ansina.config.settings import (
     EncryptionSettings,
     FaultInjectionSettings,
     OidcSettings,
+    OpencodeAgendaSettings,
     OpencodePermissionSettings,
     OpencodeSettings,
     SecuritySettings,
@@ -2484,3 +2486,163 @@ def test_opencode_timezone_resolves_an_iana_zone() -> None:
 def test_opencode_timezone_rejects_an_unknown_zone(bogus: str) -> None:
     with pytest.raises(ValueError, match="IANA zone name"):
         OpencodeSettings(timezone=bogus)
+
+
+# --- issue #97: [opencode.agenda] ----------------------------------------------------
+
+
+def _agenda(**overrides: object) -> OpencodeAgendaSettings:
+    base: dict[str, object] = {
+        "enabled": True,
+        "kickoff_prompt": "Start {weekday} {date}.",
+        "continue_prompt": "Carry on.",
+        "handoff_prompt": "Wrap up {date}.",
+    }
+    return OpencodeAgendaSettings.model_validate({**base, **overrides})
+
+
+def test_opencode_agenda_defaults_to_a_no_op() -> None:
+    agenda = OpencodeSettings().agenda
+
+    assert agenda.enabled is False
+    assert agenda.work_days == ("mon", "tue", "wed", "thu", "fri")
+    assert agenda.work_start == time(9, 0)
+    assert agenda.work_end == time(18, 0)
+    assert (agenda.kickoff_prompt, agenda.continue_prompt, agenda.handoff_prompt) == (
+        "",
+        "",
+        "",
+    )
+
+
+def test_opencode_agenda_accepts_a_complete_enabled_block() -> None:
+    agenda = _agenda(work_days=["sat", "sun"], work_start="08:30", work_end="23:59")
+
+    assert agenda.work_days == ("sat", "sun")
+    assert agenda.work_start == time(8, 30)
+    assert agenda.work_end == time(23, 59)
+
+
+@pytest.mark.parametrize("bad", ["9:00", "24:00", "09:60", "09:00:00", "noon", "", 900])
+def test_opencode_agenda_rejects_an_invalid_time(bad: object) -> None:
+    with pytest.raises(ValueError, match='"HH:MM"'):
+        _agenda(work_start=bad)
+    with pytest.raises(ValueError, match='"HH:MM"'):
+        _agenda(work_end=bad)
+
+
+@pytest.mark.parametrize("bad", ["monday", "mo", "xyz", "MON"])
+def test_opencode_agenda_rejects_an_unknown_weekday(bad: str) -> None:
+    with pytest.raises(ValueError, match="work_days"):
+        _agenda(work_days=["mon", bad])
+
+
+def test_opencode_agenda_rejects_no_work_days() -> None:
+    with pytest.raises(ValueError, match="work_days"):
+        _agenda(work_days=[])
+
+
+@pytest.mark.parametrize(
+    ("start", "end"), [("09:00", "09:00"), ("18:00", "09:00"), ("22:00", "02:00")]
+)
+def test_opencode_agenda_rejects_start_not_before_end(start: str, end: str) -> None:
+    with pytest.raises(ConfigError, match=r"work_start.*earlier than"):
+        _agenda(work_start=start, work_end=end)
+
+
+@pytest.mark.parametrize(
+    "name", ["kickoff_prompt", "continue_prompt", "handoff_prompt"]
+)
+@pytest.mark.parametrize("empty", ["", "  \n\t"])
+def test_opencode_agenda_enabled_requires_every_prompt(name: str, empty: str) -> None:
+    with pytest.raises(ConfigError, match=f"agenda.{name}: must not be empty"):
+        _agenda(**{name: empty})
+
+
+def test_opencode_agenda_disabled_allows_empty_prompts() -> None:
+    assert _agenda(enabled=False, kickoff_prompt="").kickoff_prompt == ""
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{dat}",
+        "{Date}",
+        "{}",
+        "{0}",
+        "{date:>20}",
+        "{date!r}",
+        "{date.year}",
+        "{{date}}",
+        "stray } brace",
+        "stray { brace",
+        '{"json": true}',
+    ],
+)
+@pytest.mark.parametrize(
+    "name", ["kickoff_prompt", "continue_prompt", "handoff_prompt"]
+)
+def test_opencode_agenda_rejects_unknown_placeholders(name: str, template: str) -> None:
+    # Also checked while disabled: a typo must not wait for `enabled = true`.
+    with pytest.raises(ValueError, match=r"\{date\} and \{weekday\}"):
+        _agenda(enabled=False, **{name: template})
+
+
+def test_opencode_agenda_accepts_both_placeholders_repeated() -> None:
+    agenda = _agenda(kickoff_prompt="{date} {date} {weekday}")
+
+    assert agenda.kickoff_prompt == "{date} {date} {weekday}"
+
+
+def test_opencode_agenda_prompts_are_capped_by_max_prompt_chars() -> None:
+    fits = _agenda(kickoff_prompt="x" * 90 + "{date}")  # renders to exactly 100
+
+    OpencodeSettings(max_prompt_chars=100, agenda=fits)
+
+    with pytest.raises(ConfigError, match=r"agenda\.kickoff_prompt.*max_prompt_chars"):
+        OpencodeSettings(
+            max_prompt_chars=100,
+            agenda=_agenda(kickoff_prompt="x" * 91 + "{date}"),
+        )
+
+
+def test_opencode_agenda_cap_counts_the_longest_weekday() -> None:
+    template = "x" * 91 + "{weekday}"  # "Wednesday" (9) makes this 100
+
+    OpencodeSettings(max_prompt_chars=100, agenda=_agenda(kickoff_prompt=template))
+    with pytest.raises(ConfigError, match="max_prompt_chars"):
+        OpencodeSettings(max_prompt_chars=99, agenda=_agenda(kickoff_prompt=template))
+
+
+def test_opencode_agenda_loads_from_toml(clean_env: None, tmp_cwd: Path) -> None:
+    (tmp_cwd / "ansina.toml").write_text(
+        "[opencode.agenda]\n"
+        "enabled = true\n"
+        'work_days = ["mon", "wed"]\n'
+        'work_start = "07:15"\n'
+        'work_end = "12:00"\n'
+        'kickoff_prompt = "Kick {date}"\n'
+        'continue_prompt = "Again {weekday}"\n'
+        'handoff_prompt = "Bye"\n'
+    )
+
+    agenda = load_settings().opencode.agenda
+
+    assert agenda.work_days == ("mon", "wed")
+    assert agenda.work_start == time(7, 15)
+    assert agenda.work_end == time(12, 0)
+
+
+def test_opencode_agenda_load_errors_are_config_errors(
+    clean_env: None, tmp_cwd: Path
+) -> None:
+    (tmp_cwd / "ansina.toml").write_text(
+        '[opencode.agenda]\nkickoff_prompt = "{typo}"\nwork_start = "9am"\n'
+    )
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    message = str(exc_info.value)
+    assert "opencode.agenda.kickoff_prompt" in message
+    assert "opencode.agenda.work_start" in message
