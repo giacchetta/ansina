@@ -187,6 +187,105 @@ def test_load_fixtures_rejects_a_missing_class(tmp_path: Path) -> None:
         load_fixtures(path)
 
 
+# --- agenda-tagged tick fixtures (issue #100) ----------------------------------------
+
+_AGENDA_FACTS = (
+    '{"window_open": true, "has_session_today": false, "active_runs": 0, '
+    '"intake_paused": false, "minutes_since_last_run": null, '
+    '"last_run_outcome": null, "runs_today": 0, "max_runs_per_day": 6, "gate": null}'
+)
+_FILLER = (
+    '{"id": "i", "expect": "idle", "items": [{"source": "s", "text": "t"}]}\n'
+    '{"id": "e", "expect": "escalate", "items": [{"source": "s", "text": "t"}]}\n'
+)
+
+
+def _agenda_line(body: str) -> str:
+    return _FILLER + '{"id": "g", "expect": "act", ' + body + "}\n"
+
+
+def test_bundled_agenda_fixtures_cover_every_gate_with_at_least_twelve() -> None:
+    agenda = [f for f in load_fixtures() if "agenda" in f.tags]
+
+    assert len(agenda) >= 12
+    assert {f.expect for f in agenda} == {TickDecision.ACT, TickDecision.IDLE}
+    texts = " ".join(item.text for f in agenda for item in f.items)
+    for reason in (
+        "the work window is closed",
+        "a run is already in progress",
+        "today's run limit is reached",
+        "today's run-time limit is reached",
+        "the previous run ended too recently",
+        "intake is paused",
+    ):
+        assert reason in texts
+    assert "failed" in texts
+    assert "timeout" in texts
+
+
+def test_bundled_agenda_fixtures_say_act_exactly_when_every_gate_is_open() -> None:
+    for fixture in (f for f in load_fixtures() if "agenda" in f.tags):
+        text = " ".join(item.text for item in fixture.items)
+        gates_open = "Work is pending" in text
+        assert gates_open == (fixture.expect == TickDecision.ACT), fixture.id
+        assert ("No work should start now" in text) == (not gates_open), fixture.id
+
+
+def test_bundled_agenda_fixtures_are_rendered_by_the_real_agenda_state_source() -> None:
+    fixture = next(f for f in load_fixtures() if f.id == "agenda-act-01")
+
+    agenda_items = [i for i in fixture.items if i.source == "agenda_state"]
+    assert len(agenda_items) == 5
+    assert {i.priority for i in agenda_items} == {20}
+    assert agenda_items[0].text.startswith("Work is pending")
+    # Highest priority first, the order a live tick's `collect_items` gives.
+    priorities = [i.priority for i in fixture.items]
+    assert priorities == sorted(priorities, reverse=True)
+    # The nominal daemon context rides alongside, as in a live tick.
+    assert any(i.source == "daemon_state" for i in fixture.items)
+
+
+def test_agenda_facts_alone_supply_the_items(tmp_path: Path) -> None:
+    path = _write(tmp_path, _agenda_line(f'"agenda_facts": {_AGENDA_FACTS}'))
+
+    fixture = next(f for f in load_fixtures(path) if f.id == "g")
+
+    assert [i.source for i in fixture.items] == ["agenda_state"] * 5
+
+
+def test_agenda_facts_rejects_an_unknown_gate(tmp_path: Path) -> None:
+    facts = _AGENDA_FACTS.replace('"gate": null', '"gate": "nonsense"')
+    path = _write(tmp_path, _agenda_line(f'"agenda_facts": {facts}'))
+
+    with pytest.raises(FixtureError, match="invalid agenda_facts"):
+        load_fixtures(path)
+
+
+def test_agenda_facts_rejects_a_missing_gate_key(tmp_path: Path) -> None:
+    facts = _AGENDA_FACTS.replace(', "gate": null', "")
+    path = _write(tmp_path, _agenda_line(f'"agenda_facts": {facts}'))
+
+    with pytest.raises(FixtureError, match="invalid agenda_facts"):
+        load_fixtures(path)
+
+
+def test_agenda_facts_rejects_an_unknown_field(tmp_path: Path) -> None:
+    facts = _AGENDA_FACTS.replace('"gate": null', '"gate": null, "extra": 1')
+    path = _write(tmp_path, _agenda_line(f'"agenda_facts": {facts}'))
+
+    with pytest.raises(FixtureError, match="invalid agenda_facts"):
+        load_fixtures(path)
+
+
+def test_a_fixture_with_neither_items_nor_agenda_facts_is_rejected(
+    tmp_path: Path,
+) -> None:
+    path = _write(tmp_path, _agenda_line('"note": "nothing"'))
+
+    with pytest.raises(FixtureError, match="missing required key"):
+        load_fixtures(path)
+
+
 # --- load_triage_fixtures (issue #13) ----------------------------------------------
 
 
