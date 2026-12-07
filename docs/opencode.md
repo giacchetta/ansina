@@ -491,8 +491,9 @@ event" family for the full field reference.
 ## Agenda
 
 `[opencode.agenda]` is the operator's work window and prompt templates for the daily
-autonomy loop. It is **configuration only**: nothing in it starts a run, and with
-`enabled = false` (the default) nothing in it is required.
+autonomy loop. It is **configuration only**: nothing in it starts a run (the Heart's
+gated start, below, is what acts on it), and with `enabled = false` (the default)
+nothing in it is required.
 
 ```toml
 [opencode]
@@ -562,6 +563,46 @@ min_gap_minutes = 15               # cooldown after a run ends; 0 = off
   safe direction for a ceiling).
 - `AgendaBudget.usage().runs_summary` renders `"N of M runs used today"` for the
   Heart's state snapshot.
+
+## Gated Heart start
+
+Inside deterministic gates, the Heart's `act` decision means **"start work now"**.
+This is the one place the Heart creates work (it amends the earlier rule that the
+Heart never starts new work), so it is deliberately narrow:
+
+- **The Heart decides *whether*, nothing else.** Its reply is consumed only as
+  act / don't act. It never chooses the prompt (your `kickoff_prompt` /
+  `continue_prompt`), the session (today's) or the time (the gates). Its raw output
+  is never given to the handler, so it cannot reach a prompt, a session id or an
+  argv.
+- **Off by default.** It needs both `[opencode.agenda] enabled = true` and
+  `[heart.tick] agenda_start = true`; either one off leaves the daemon exactly as it
+  was (same handlers, same snapshot).
+
+```toml
+[heart.tick]
+agenda_start = true
+```
+
+- **The gates**, checked on every `act`, first failure wins and is named in the
+  journal: `disabled` (agenda off), `outside_window` (not a work day, or outside
+  `work_start`..`work_end`), `intake_paused`, `run_active` (a run is queued or
+  running), then the daily budget's `cooldown`, `daily_run_cap`, `daily_minutes_cap`.
+  If any fails, nothing starts.
+- **When every gate is open** the handler sends `kickoff_prompt` when today has no
+  session yet, else `continue_prompt`, as a run in the daily session, recorded as
+  `origin = "agenda"` (runs through the API are `manual`, a Heart retry or nudge is
+  `intervention`; `GET /opencode/runs` shows it).
+- **What the Heart sees** (`agenda_state` in its snapshot): whether the window is
+  open, whether the executor is idle or busy, whether today's session started, how
+  many of the day's runs are used, and how long ago the last run ended and how it
+  went. "Window open, executor idle" reads as work pending. It sees nothing about
+  the board.
+- **The journal** (`GET /heart/journal`) gets a second row on the same tick for
+  every `act`: `agenda_outcome` is `started` (`opencode_run_id` is the run and
+  `opencode_detail` says which prompt), `gated` (`agenda_gate` names the gate) or
+  `error` (every gate passed but the run was still refused, for example intake was
+  paused a moment later; `opencode_detail` has the reason).
 
 ## Config reference
 

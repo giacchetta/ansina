@@ -20,6 +20,7 @@ import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Self
 
 from ansina.auth.clock import iso
@@ -31,6 +32,19 @@ _TERMINAL_STATUSES: frozenset[str] = frozenset(
     {"succeeded", "failed", "timeout", "cancelled"}
 )
 _ACTIVE_STATUSES: tuple[str, ...] = ("queued", "running")
+
+
+class OpencodeRunOrigin(StrEnum):
+    """Who started a run — `opencode_runs.origin`'s own `CHECK` (migration `0016`).
+
+    `MANUAL` is every run submitted through the API and the default; `INTERVENTION` a
+    Heart retry or nudge (`apply_intervention`); `AGENDA` a run the Heart's gated start
+    began (`AgendaStartHandler`).
+    """
+
+    MANUAL = "manual"
+    INTERVENTION = "intervention"
+    AGENDA = "agenda"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +71,7 @@ class OpencodeRun:
     duration_seconds: float | None
     retry_of: str | None
     intervention_count: int
+    origin: OpencodeRunOrigin = OpencodeRunOrigin.MANUAL
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Self:
@@ -81,6 +96,7 @@ class OpencodeRun:
             duration_seconds=row["duration_seconds"],
             retry_of=row["retry_of"],
             intervention_count=row["intervention_count"],
+            origin=OpencodeRunOrigin(row["origin"]),
         )
 
 
@@ -110,6 +126,7 @@ class OpencodeRunRepository:
         model: str | None = None,
         agent: str | None = None,
         retry_of: str | None = None,
+        origin: OpencodeRunOrigin = OpencodeRunOrigin.MANUAL,
     ) -> OpencodeRun:
         """Inserts one `status='queued'` row. Never sweeps as a side effect, unlike
         `HeartJournalRepository.append()` — `OpencodeRunService.submit()` checks
@@ -123,10 +140,19 @@ class OpencodeRunRepository:
                 """
                 INSERT INTO opencode_runs
                     (id, created_at, status, session_id, prompt, model, agent,
-                     error_detail, retry_of)
-                VALUES (?, ?, 'queued', ?, ?, ?, ?, '', ?)
+                     error_detail, retry_of, origin)
+                VALUES (?, ?, 'queued', ?, ?, ?, ?, '', ?, ?)
                 """,
-                (run_id, created_at, session_id, prompt, model, agent, retry_of),
+                (
+                    run_id,
+                    created_at,
+                    session_id,
+                    prompt,
+                    model,
+                    agent,
+                    retry_of,
+                    origin.value,
+                ),
             )
             row = cursor.execute(
                 "SELECT * FROM opencode_runs WHERE id = ?", (run_id,)
@@ -326,6 +352,22 @@ class OpencodeRunRepository:
             .fetchone()
         )
         return (int(row[0]), int(row[1]), int(row[2]))
+
+    def last_finished_status(self) -> str | None:
+        """The status of the run that ended most recently (`succeeded`/`failed`/
+        `timeout`/`cancelled`), whatever its origin, or `None` when none has ended.
+        Backs the Heart's agenda snapshot ("the last run failed"); the table is
+        retention-bounded, so the unindexed `completed_at` ordering stays small.
+        """
+        row = (
+            self._db.connection()
+            .execute(
+                "SELECT status FROM opencode_runs WHERE completed_at IS NOT NULL "
+                "ORDER BY completed_at DESC, id DESC LIMIT 1"
+            )
+            .fetchone()
+        )
+        return None if row is None else str(row["status"])
 
     def run_timings_between(self, since: str, until: str) -> list[RunTiming]:
         """Timing columns of every run with `since <= created_at < until`, whatever

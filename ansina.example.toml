@@ -120,6 +120,16 @@ opencode_interventions = false
 # count.
 opencode_max_retries_per_run = 2
 
+# The Heart's gated start of the day's work (issue #99). Inside the deterministic
+# gates below, an `act` decision means "start work now": the Heart only says
+# whether, never what (the prompt is your kickoff_prompt/continue_prompt template),
+# which session (today's) or when. Gates, in order: [opencode.agenda] enabled, inside
+# the work window, intake not paused, no queued/running run, cooldown elapsed, daily
+# caps not reached. A refused act is journaled with the first failing gate's name.
+# Needs [opencode.agenda] enabled = true as well and is a no-op without it. false
+# (the default) is a byte-for-byte no-op. See docs/opencode.md, "Gated Heart start".
+agenda_start = false
+
 # No two of retry/nudge/pause_intake within this many ticks of each other.
 # Does NOT gate escalate_to_brain, which is the deliberate fallback once this
 # cooldown is itself what's blocking the other three.
@@ -734,7 +744,8 @@ timezone = ""
 
 [opencode.agenda]
 # The operator's work window and prompt templates for the daily autonomy loop (M12).
-# CONFIGURATION ONLY: nothing here starts a run by itself. Off by default; with
+# CONFIGURATION ONLY: nothing here starts a run by itself (the Heart's gated start,
+# [heart.tick] agenda_start, is what acts on it). Off by default; with
 # enabled = false nothing below is required. The window is read in [opencode]
 # timezone (empty = the host's zone), the same zone that defines the daily session's
 # day. See docs/opencode.md, "Agenda".
@@ -772,8 +783,8 @@ handoff_prompt = ""
 # (Heart-started, POST /opencode/runs, retries, nudges) counts against it, but only a
 # Heart-started run is ever refused: manual runs, pause_intake and interventions are
 # counted and never blocked, and a cap never cancels a run already in progress. "Today"
-# is the calendar day in [opencode] timezone. Nothing reads these until the Heart
-# start gate exists; see docs/opencode.md, "Daily budget".
+# is the calendar day in [opencode] timezone. The Heart's start reads these when
+# [heart.tick] agenda_start is on; see docs/opencode.md, "Daily budget".
 #
 # max_runs_per_day: runs created today, including queued ones. The next Heart start
 #   is refused once this many exist (gate name: daily_run_cap).

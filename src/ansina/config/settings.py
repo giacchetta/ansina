@@ -234,6 +234,15 @@ class TickSettings(BaseModel):
     # itself become the feedback loop this ceiling exists to prevent.
     opencode_max_interventions_per_hour: int = Field(default=6, ge=1)
 
+    # Issue #99: the Heart's gated start of the day's work
+    # (`heart.tick.agenda_start_handler.AgendaStartHandler`). Inside deterministic
+    # gates (work window, intake, no active run, cooldown, daily caps) an `act` decision
+    # means "start work now"; the Heart never chooses the prompt, the session or the
+    # time. Needs `[opencode.agenda] enabled` too and is a no-op without it, and
+    # `False` (the default) leaves the exact pre-#99 handler graph and snapshot
+    # sources, the same verified-no-op discipline as `opencode_interventions`.
+    agenda_start: bool = False
+
 
 class JournalSettings(BaseModel):
     """The `heart_journal` table's bounded retention and replay size, consumed by
@@ -1240,7 +1249,8 @@ class OpencodeAgendaSettings(BaseModel):
     """`[opencode.agenda]` — the operator's work window and prompt templates for
     the daily autonomy loop (M12). **Configuration only**: nothing here starts a
     run; `ansina.opencode.agenda` turns it into `in_work_window` and rendered
-    prompts, and a later issue decides when to start.
+    prompts, and the Heart's gated start (`[heart.tick] agenda_start`,
+    `heart.tick.agenda_start_handler`) is what decides when to start.
 
     `enabled = False` (the default) is the usual no-op shape: nothing is required
     and no prompt is validated for being non-empty. The window is evaluated in
@@ -1257,7 +1267,7 @@ class OpencodeAgendaSettings(BaseModel):
     deterministic daily budget (`ansina.opencode.budget.AgendaBudget`): how many runs
     may have started today, how many wall-clock minutes they may have used, and the
     cooldown between a run ending and the next Heart-started one. They gate
-    Heart-started runs only and are still plain configuration here.
+    Heart-started runs only and are plain configuration here.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)

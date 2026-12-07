@@ -257,6 +257,8 @@ def test_admin_submits_a_run_with_no_sudo_grant_needed(
     body = response.json()
     assert body["status"] == "queued"
     assert body["prompt"] == "say hello"
+    # Issue #99: a run submitted through the API is always `manual`.
+    assert body["origin"] == "manual"
 
 
 def test_sudoed_maintain_submits_a_run(

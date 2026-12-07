@@ -32,7 +32,7 @@ from ansina.opencode.events import (
     RunStatus,
 )
 from ansina.opencode.interventions import OpencodeAction
-from ansina.opencode.repository import OpencodeRunRepository
+from ansina.opencode.repository import OpencodeRunOrigin, OpencodeRunRepository
 from ansina.opencode.service import OpencodeRunService, build_opencode_run_service
 from ansina.opencode.telemetry import OpencodeTelemetryWriter
 from ansina.storage.database import Database
@@ -212,6 +212,22 @@ async def test_submit_creates_a_queued_row_and_writes_submitted_telemetry(
     lines = _read_lines(tmp_path)
     assert lines[0]["event"] == "submitted"
     assert lines[0]["run_id"] == run.id
+    await service.stop()
+
+
+async def test_submit_records_the_run_origin(db: Database, tmp_path: Path) -> None:
+    service, repository = _service(db, tmp_path, runner=_HangingAgentRunner())
+
+    manual = await service.submit(RunRequest(prompt="by the api"))
+    agenda = await service.submit(
+        RunRequest(prompt="by the heart"), origin=OpencodeRunOrigin.AGENDA
+    )
+
+    assert manual.origin is OpencodeRunOrigin.MANUAL
+    assert agenda.origin is OpencodeRunOrigin.AGENDA
+    stored = repository.get(agenda.id)
+    assert stored is not None
+    assert stored.origin is OpencodeRunOrigin.AGENDA
     await service.stop()
 
 
@@ -744,6 +760,8 @@ async def test_apply_intervention_retry_resubmits_with_retry_of_and_bumps_count(
     retries = [r for r in repository.list_recent(limit=10) if r.retry_of == run.id]
     assert len(retries) == 1
     assert retries[0].prompt == "say hello"
+    assert retries[0].origin is OpencodeRunOrigin.INTERVENTION
+    assert run.origin is OpencodeRunOrigin.MANUAL
     lines = [
         line for line in _read_lines(tmp_path) if line.get("event") == "intervention"
     ]
@@ -766,6 +784,8 @@ async def test_apply_intervention_nudge_resubmits_with_the_fixed_continuation(
     reloaded = repository.get(run.id)
     assert reloaded is not None
     assert reloaded.intervention_count == 1
+    nudges = [r for r in repository.list_recent(limit=10) if r.retry_of == run.id]
+    assert [r.origin for r in nudges] == [OpencodeRunOrigin.INTERVENTION]
     await service.stop()
 
 

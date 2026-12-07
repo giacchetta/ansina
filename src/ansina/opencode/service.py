@@ -57,7 +57,11 @@ from ansina.opencode.interventions import (
     build_retry_request,
 )
 from ansina.opencode.preflight import build_opencode_service
-from ansina.opencode.repository import OpencodeRun, OpencodeRunRepository
+from ansina.opencode.repository import (
+    OpencodeRun,
+    OpencodeRunOrigin,
+    OpencodeRunRepository,
+)
 from ansina.opencode.telemetry import (
     OpencodeTelemetryWriter,
     build_opencode_telemetry_writer,
@@ -248,6 +252,7 @@ class OpencodeRunService:
         *,
         retry_of: str | None = None,
         use_daily_session: bool = False,
+        origin: OpencodeRunOrigin = OpencodeRunOrigin.MANUAL,
     ) -> OpencodeRun:
         """Validate, persist a `queued` row, emit the `submitted` telemetry line,
         then launch (and track) a background task that actually drives the run.
@@ -271,6 +276,10 @@ class OpencodeRunService:
         submitted for. Passing it without a configured `DailySessionService`, or with
         a request that already names a session, is a programming error
         (`ValueError`), not a client one.
+
+        `origin` (issue #99) records who started the run in `opencode_runs.origin`:
+        `MANUAL` for the API (the default), `INTERVENTION` for the Heart's retry/
+        nudge below, `AGENDA` for the Heart's gated start.
         """
         if use_daily_session:
             request, record_session_day = await self._resolve_daily_session(request)
@@ -303,6 +312,7 @@ class OpencodeRunService:
                 model=request.model,
                 agent=request.agent,
                 retry_of=retry_of,
+                origin=origin,
             )
         )
         if self._telemetry is not None:
@@ -567,14 +577,22 @@ class OpencodeRunService:
         if action is OpencodeAction.RETRY:
             if run.status not in _RETRYABLE_STATUSES:
                 return ("declined", f"run is {run.status!r}, not retryable")
-            new_run = await self.submit(build_retry_request(run), retry_of=run.id)
+            new_run = await self.submit(
+                build_retry_request(run),
+                retry_of=run.id,
+                origin=OpencodeRunOrigin.INTERVENTION,
+            )
             await anyio.to_thread.run_sync(
                 self._repository.increment_intervention_count, run_id
             )
             detail = f"resubmitted as {new_run.id}"
             outcome = ("applied", detail)
         elif action is OpencodeAction.NUDGE:
-            new_run = await self.submit(build_nudge_request(run), retry_of=run.id)
+            new_run = await self.submit(
+                build_nudge_request(run),
+                retry_of=run.id,
+                origin=OpencodeRunOrigin.INTERVENTION,
+            )
             await anyio.to_thread.run_sync(
                 self._repository.increment_intervention_count, run_id
             )

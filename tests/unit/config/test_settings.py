@@ -66,6 +66,7 @@ def test_defaults_only(clean_env: None, tmp_cwd: Path) -> None:
     assert settings.heart.tick.interval_seconds == 30.0
     assert settings.heart.tick.jitter_seconds == 3.0
     assert settings.heart.tick.escalate_to_brain is False
+    assert settings.heart.tick.agenda_start is False
     assert settings.heart.tick.fault_injection.enabled is False
     assert settings.heart.tick.fault_injection.schedule_path is None
     assert settings.heart.journal.max_entries == 2000
@@ -2697,3 +2698,11 @@ def test_opencode_agenda_budget_loads_from_toml(clean_env: None, tmp_cwd: Path) 
     assert agenda.max_runs_per_day == 3
     assert agenda.max_run_minutes_per_day == 90
     assert agenda.min_gap_minutes == 20
+
+
+def test_heart_tick_agenda_start_loads_from_toml(
+    clean_env: None, tmp_cwd: Path
+) -> None:
+    (tmp_cwd / "ansina.toml").write_text("[heart.tick]\nagenda_start = true\n")
+
+    assert load_settings().heart.tick.agenda_start is True

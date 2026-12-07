@@ -23,12 +23,14 @@ from ansina.api.authorization import require
 from ansina.api.problems import CODE_REQUEST_INVALID, problem_response
 from ansina.auth.clock import parse_iso
 from ansina.heart.journal import (
+    AgendaStartStatus,
     BrainEscalationStatus,
     HeartJournalRepository,
     JournalEntry,
     OpencodeInterventionStatus,
 )
 from ansina.heart.tick.decision import TickDecision
+from ansina.opencode.agenda_gates import StartGate
 from ansina.opencode.interventions import OpencodeAction
 
 if TYPE_CHECKING:
@@ -68,6 +70,11 @@ class JournalEntryOut(BaseModel):
     its `tick_number`. For `OpencodeAction.ESCALATE_TO_BRAIN` specifically, that
     second row carries both this widening's fields and the `brain_*` ones above,
     on the same row.
+
+    `agenda_outcome`/`agenda_gate` (issue #99) are `null` on every row that is not a
+    gated Heart start — populated only on the second row `AgendaStartHandler` appends
+    after an `act` tick's own row. `opencode_run_id` is then the run it started and
+    `agenda_gate` the first failing gate when the outcome is `gated`.
     """
 
     id: str
@@ -85,6 +92,8 @@ class JournalEntryOut(BaseModel):
     opencode_action: OpencodeAction | None
     opencode_outcome: OpencodeInterventionStatus | None
     opencode_detail: str
+    agenda_outcome: AgendaStartStatus | None
+    agenda_gate: StartGate | None
 
     @classmethod
     def from_model(cls, entry: JournalEntry) -> JournalEntryOut:
@@ -104,6 +113,8 @@ class JournalEntryOut(BaseModel):
             opencode_action=entry.opencode_action,
             opencode_outcome=entry.opencode_outcome,
             opencode_detail=entry.opencode_detail,
+            agenda_outcome=entry.agenda_outcome,
+            agenda_gate=entry.agenda_gate,
         )
 
 
