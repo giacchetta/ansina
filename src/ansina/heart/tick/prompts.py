@@ -93,23 +93,25 @@ Reply with exactly one word: idle, act, or escalate.
 """
 
 # `strict` plus one clause for the gated start of the day's work (issue #100).
-# Measured on the real Mac Mini M4 with `strict` alone (round 1), the model answered
-# `idle` to all 7 "Work is pending: the work window is open and the executor is idle"
-# fixtures (agenda accuracy 58.8%, gate FAIL): `strict`'s `act` means "exactly one
-# specific problem ... obvious, routine fix", and pending work is not a problem, so the
-# model read it as nothing to do. This variant names that state as `act` and the
-# matching "No work should start now" state as `idle`; every other rule is `strict`'s
-# verbatim, so the non-agenda fixtures stay comparable. Not the default until its own
-# bench passes.
+# Round 1, `strict` alone, real Mac Mini M4: all 7 "Work is pending" fixtures answered
+# `idle` (agenda accuracy 58.8%, gate FAIL): `strict`'s `act` means "exactly one
+# specific problem ... obvious, routine fix", and pending work is not a problem.
+# Round 2 defined the new `act` case as "the work window is open and the executor is
+# idle": all 7 `act` fixtures were fixed (76.5%, gate FAIL) but the cooldown and
+# intake-paused fixtures, which also have an open window and an idle executor, flipped
+# to `act` (the model applied the literal definition and ignored the "No work should
+# start now" line). Round 3 drops the definition and keys on the state's own two
+# verdict lines instead. Every other rule is `strict`'s verbatim, so the non-agenda
+# fixtures stay comparable. Not the default until its own bench passes.
 _AGENDA = """\
 Task: classify the current state as exactly one of idle, act, escalate.
 
 Rules:
-- idle: nothing needs attention right now, including when the state says no work \
-should start now.
+- idle: nothing needs attention right now, including when the state says "No work \
+should start now".
 - act: exactly one specific problem needs attention, and it has an obvious, routine \
-fix you can apply yourself — or the state says work is pending, meaning the work \
-window is open and the executor is idle, so it is time to start the work.
+fix you can apply yourself — or the state says "Work is pending", which means it is \
+time to start the work.
 - escalate: something needs attention beyond your capability (a judgment call, a \
 security concern) — or two or more problems are happening at once, or one problem \
 keeps recurring despite already being retried. Hand off to the Brain.
