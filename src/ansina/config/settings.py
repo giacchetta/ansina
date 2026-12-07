@@ -1252,6 +1252,12 @@ class OpencodeAgendaSettings(BaseModel):
     load error (there is no escape, so literal braces cannot appear). Each prompt
     is checked against `[opencode] max_prompt_chars` in `OpencodeSettings`, which
     is the model that can see both.
+
+    `max_runs_per_day`, `max_run_minutes_per_day` and `min_gap_minutes` are the
+    deterministic daily budget (`ansina.opencode.budget.AgendaBudget`): how many runs
+    may have started today, how many wall-clock minutes they may have used, and the
+    cooldown between a run ending and the next Heart-started one. They gate
+    Heart-started runs only and are still plain configuration here.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -1267,6 +1273,11 @@ class OpencodeAgendaSettings(BaseModel):
     kickoff_prompt: str = ""
     continue_prompt: str = ""
     handoff_prompt: str = ""
+    # The hard daily ceiling on Heart-started runs (`ansina.opencode.budget`). Runs
+    # of every origin are counted against it; only a Heart-started run is refused.
+    max_runs_per_day: int = Field(default=6, gt=0)
+    max_run_minutes_per_day: int = Field(default=240, gt=0)
+    min_gap_minutes: int = Field(default=15, ge=0)
 
     @field_validator("work_start", "work_end", mode="before")
     @classmethod

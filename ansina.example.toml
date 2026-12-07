@@ -768,6 +768,23 @@ handoff_prompt = ""
 # continue_prompt = "Continue today's work ({weekday} {date}) where you left off."
 # handoff_prompt = "The work day ({date}) is ending. Summarize what is done and what is next."
 
+# The hard daily ceiling on runs the Heart starts on its own. A run of ANY origin
+# (Heart-started, POST /opencode/runs, retries, nudges) counts against it, but only a
+# Heart-started run is ever refused: manual runs, pause_intake and interventions are
+# counted and never blocked, and a cap never cancels a run already in progress. "Today"
+# is the calendar day in [opencode] timezone. Nothing reads these until the Heart
+# start gate exists; see docs/opencode.md, "Daily budget".
+#
+# max_runs_per_day: runs created today, including queued ones. The next Heart start
+#   is refused once this many exist (gate name: daily_run_cap).
+max_runs_per_day = 6
+# max_run_minutes_per_day: wall-clock minutes of today's runs (a running run counts
+#   its elapsed time so far). Refused once reached (gate name: daily_minutes_cap).
+max_run_minutes_per_day = 240
+# min_gap_minutes: cooldown between a run ending and the next Heart start; 0 turns it
+#   off (gate name: cooldown).
+min_gap_minutes = 15
+
 [opencode.permission]
 # The deny-by-default permission block rendered into the generated
 # opencode.json (and, as defense in depth, into the OPENCODE_CONFIG_CONTENT

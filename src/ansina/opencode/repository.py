@@ -84,6 +84,17 @@ class OpencodeRun:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class RunTiming:
+    """The few columns of a run the daily budget needs — never the prompt."""
+
+    created_at: str
+    status: str
+    started_at: str | None
+    completed_at: str | None
+    duration_seconds: float | None
+
+
 class OpencodeRunRepository:
     """CRUD + the one status mutator on `opencode_runs`."""
 
@@ -315,6 +326,34 @@ class OpencodeRunRepository:
             .fetchone()
         )
         return (int(row[0]), int(row[1]), int(row[2]))
+
+    def run_timings_between(self, since: str, until: str) -> list[RunTiming]:
+        """Timing columns of every run with `since <= created_at < until`, whatever
+        its origin (Heart-started, API-submitted, retry, nudge) — one range scan on
+        `idx_opencode_runs_created_at`, which backs `ansina.opencode.budget`'s daily
+        caps. Both bounds are `iso()` strings compared as text, like every other
+        `created_at` filter here.
+        """
+        rows = (
+            self._db.connection()
+            .execute(
+                "SELECT created_at, status, started_at, completed_at, "
+                "duration_seconds FROM opencode_runs "
+                "WHERE created_at >= ? AND created_at < ?",
+                (since, until),
+            )
+            .fetchall()
+        )
+        return [
+            RunTiming(
+                created_at=row["created_at"],
+                status=row["status"],
+                started_at=row["started_at"],
+                completed_at=row["completed_at"],
+                duration_seconds=row["duration_seconds"],
+            )
+            for row in rows
+        ]
 
     def sweep(self, now: datetime, *, max_entries: int, retention_days: int) -> int:
         """Deletes every row that is either older than `retention_days` *or* outside

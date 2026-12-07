@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 
 from ansina.auth.clock import iso
-from ansina.opencode.repository import OpencodeRunRepository
+from ansina.opencode.repository import OpencodeRunRepository, RunTiming
 from ansina.storage.database import Database
 
 _NOW = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -477,3 +477,62 @@ def test_increment_intervention_count_works_against_an_already_terminal_run(
 def test_increment_intervention_count_on_an_unknown_id_raises(db: Database) -> None:
     with pytest.raises(AssertionError):
         OpencodeRunRepository(db).increment_intervention_count("does-not-exist")
+
+
+# --- run_timings_between (issue #98) --------------------------------------------------
+
+
+def test_run_timings_between_is_a_half_open_range_of_every_origin(
+    db: Database,
+) -> None:
+    repository = OpencodeRunRepository(db)
+    before = repository.create(created_at="2026-05-04T09:59:59.999Z", prompt="a")
+    first = repository.create(created_at="2026-05-04T10:00:00.000Z", prompt="b")
+    retry = repository.create(
+        created_at="2026-05-04T11:00:00.000Z", prompt="c", retry_of=first.id
+    )
+    repository.create(created_at="2026-05-04T12:00:00.000Z", prompt="d")  # excluded
+    repository.update_status(
+        first.id,
+        "succeeded",
+        started_at="2026-05-04T10:00:01.000Z",
+        completed_at="2026-05-04T10:05:01.000Z",
+        duration_seconds=300.0,
+    )
+
+    timings = repository.run_timings_between(
+        "2026-05-04T10:00:00.000Z", "2026-05-04T12:00:00.000Z"
+    )
+
+    assert before.id not in {first.id, retry.id}
+    assert sorted(timings, key=lambda t: t.created_at) == [
+        RunTiming(
+            created_at="2026-05-04T10:00:00.000Z",
+            status="succeeded",
+            started_at="2026-05-04T10:00:01.000Z",
+            completed_at="2026-05-04T10:05:01.000Z",
+            duration_seconds=300.0,
+        ),
+        RunTiming(
+            created_at="2026-05-04T11:00:00.000Z",
+            status="queued",
+            started_at=None,
+            completed_at=None,
+            duration_seconds=None,
+        ),
+    ]
+
+
+def test_run_timings_between_uses_the_created_at_index(db: Database) -> None:
+    plan = (
+        db.connection()
+        .execute(
+            "EXPLAIN QUERY PLAN SELECT created_at, status, started_at, completed_at, "
+            "duration_seconds FROM opencode_runs "
+            "WHERE created_at >= ? AND created_at < ?",
+            ("a", "b"),
+        )
+        .fetchall()
+    )
+
+    assert any("idx_opencode_runs_created_at" in row["detail"] for row in plan)

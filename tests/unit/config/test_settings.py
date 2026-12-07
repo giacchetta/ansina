@@ -2646,3 +2646,54 @@ def test_opencode_agenda_load_errors_are_config_errors(
     message = str(exc_info.value)
     assert "opencode.agenda.kickoff_prompt" in message
     assert "opencode.agenda.work_start" in message
+
+
+# --- issue #98: [opencode.agenda] daily budget ---------------------------------------
+
+
+def test_opencode_agenda_budget_defaults() -> None:
+    agenda = OpencodeSettings().agenda
+
+    assert agenda.max_runs_per_day == 6
+    assert agenda.max_run_minutes_per_day == 240
+    assert agenda.min_gap_minutes == 15
+
+
+def test_opencode_agenda_budget_accepts_explicit_values_and_a_zero_gap() -> None:
+    agenda = _agenda(max_runs_per_day=1, max_run_minutes_per_day=1, min_gap_minutes=0)
+
+    assert (
+        agenda.max_runs_per_day,
+        agenda.max_run_minutes_per_day,
+        agenda.min_gap_minutes,
+    ) == (1, 1, 0)
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("max_runs_per_day", 0),
+        ("max_runs_per_day", -1),
+        ("max_run_minutes_per_day", 0),
+        ("max_run_minutes_per_day", -5),
+        ("min_gap_minutes", -1),
+    ],
+)
+def test_opencode_agenda_budget_rejects_out_of_range_values(key: str, bad: int) -> None:
+    with pytest.raises(ValidationError):
+        _agenda(**{key: bad})
+
+
+def test_opencode_agenda_budget_loads_from_toml(clean_env: None, tmp_cwd: Path) -> None:
+    (tmp_cwd / "ansina.toml").write_text(
+        "[opencode.agenda]\n"
+        "max_runs_per_day = 3\n"
+        "max_run_minutes_per_day = 90\n"
+        "min_gap_minutes = 20\n"
+    )
+
+    agenda = load_settings().opencode.agenda
+
+    assert agenda.max_runs_per_day == 3
+    assert agenda.max_run_minutes_per_day == 90
+    assert agenda.min_gap_minutes == 20

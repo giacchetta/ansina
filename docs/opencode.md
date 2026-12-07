@@ -529,6 +529,40 @@ handoff_prompt = "The work day ({date}) is ending. Summarize what is done and wh
   while `enabled = true`, and a prompt whose longest rendering exceeds
   `max_prompt_chars`.
 
+## Daily budget
+
+The same `[opencode.agenda]` table carries the hard ceiling behind the Heart's
+decision to start work on its own. Like the window it is **configuration plus a
+pure check**: `ansina.opencode.budget.AgendaBudget.check()` returns which gate (if
+any) refuses a Heart-started run, and nothing here starts or stops a run.
+
+```toml
+[opencode.agenda]
+max_runs_per_day = 6               # runs created today
+max_run_minutes_per_day = 240      # wall-clock minutes of today's runs
+min_gap_minutes = 15               # cooldown after a run ends; 0 = off
+```
+
+- **What is counted:** every run in `opencode_runs` created today, whatever its
+  origin (Heart-started, `POST /opencode/runs`, retries, nudges), so the cap cannot
+  be sidestepped. It reads the table on every call, so a restart loses nothing.
+  "Today" is the calendar day in `[opencode] timezone`, the daily session's day.
+- **What is gated:** Heart-started runs only. Manual runs, `pause_intake` and
+  interventions are counted and never blocked, and a cap never cancels a run that is
+  already in progress (a running run's elapsed time still counts, so it can push the
+  *next* start over the cap).
+- **Gate names**, checked in this order, first one wins: `daily_run_cap` (runs today
+  >= `max_runs_per_day`: the Nth run starts, the N+1th is refused),
+  `daily_minutes_cap` (minutes today >= `max_run_minutes_per_day`) and `cooldown`
+  (the newest run ended less than `min_gap_minutes` ago; a run still running is not
+  a cooldown, whether the executor is busy is a separate question).
+- **Minutes** are a run's recorded duration; a queued run counts none, a running one
+  its time so far. A run swept to `failed` after a crash has no duration and counts
+  from its start to the boot-time sweep, which can overstate by the downtime (the
+  safe direction for a ceiling).
+- `AgendaBudget.usage().runs_summary` renders `"N of M runs used today"` for the
+  Heart's state snapshot.
+
 ## Config reference
 
 `ansina.example.toml`'s `[opencode]` and `[opencode.permission]` blocks document every
