@@ -693,6 +693,12 @@ server_port = 4096
 # retried with backoff). Its shutdown grace window is shutdown_timeout_seconds.
 server_startup_timeout_seconds = 30.0
 
+# The IANA zone that defines a "day" for the daily OpenCode session (M12): every
+# run Ansina starts on its own during one calendar day goes into the same
+# session, and midnight in this zone starts a new one. Empty = the host's own
+# local zone. Example: "Europe/Madrid".
+timezone = ""
+
 # MCP servers handed to OpenCode, one [opencode.mcp.<name>] table each, mirroring
 # OpenCode's own `mcp` config and emitted verbatim into the generated config
 # (Ansina knows nothing about any server). The name may use letters, digits, "_"

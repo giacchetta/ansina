@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal, get_args
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     BaseModel,
@@ -1380,6 +1381,30 @@ class OpencodeSettings(BaseModel):
     # backoff). Its shutdown grace window is `shutdown_timeout_seconds` above.
     server_port: int = Field(default=4096, ge=1024, le=65535)
     server_startup_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    # Issue #96: the IANA zone (e.g. "Europe/Madrid") that defines a "day" for
+    # the daily OpenCode session — midnight in this zone starts a new session.
+    # `""` (the default) means the host's own local zone.
+    timezone: str = ""
+
+    @property
+    def zone(self) -> ZoneInfo | None:
+        """`timezone` resolved to a `ZoneInfo`; `None` means the host's zone."""
+        return ZoneInfo(self.timezone) if self.timezone else None
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        if not value:
+            return value
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise ValueError(
+                f"opencode.timezone must be an IANA zone name such as "
+                f"'Europe/Madrid' (or empty for the host's zone) — got {value!r}"
+            ) from exc
+        return value
 
     @model_validator(mode="after")
     def _validate_run_limits(self) -> OpencodeSettings:

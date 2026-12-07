@@ -2461,3 +2461,26 @@ def test_opencode_mcp_secret_env_names_come_from_enabled_servers() -> None:
 
 def test_opencode_mcp_default_has_no_secret_env_names() -> None:
     assert OpencodeSettings().mcp_secret_env_names == ()
+
+
+# --- issue #96: [opencode] timezone -------------------------------------------------
+
+
+def test_opencode_timezone_defaults_to_the_host_zone() -> None:
+    settings = OpencodeSettings()
+
+    assert settings.timezone == ""
+    assert settings.zone is None
+
+
+def test_opencode_timezone_resolves_an_iana_zone() -> None:
+    settings = OpencodeSettings(timezone="Europe/Madrid")
+
+    assert settings.zone is not None
+    assert settings.zone.key == "Europe/Madrid"
+
+
+@pytest.mark.parametrize("bogus", ["Not/AZone", "../etc/passwd", "UTC+3 please"])
+def test_opencode_timezone_rejects_an_unknown_zone(bogus: str) -> None:
+    with pytest.raises(ValueError, match="IANA zone name"):
+        OpencodeSettings(timezone=bogus)

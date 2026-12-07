@@ -30,8 +30,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
@@ -45,6 +46,10 @@ from ansina.errors import (
     OpencodeRunFailedError,
 )
 from ansina.logging import get_logger
+from ansina.opencode.daily_session import (
+    DailySessionService,
+    OpencodeSessionRepository,
+)
 from ansina.opencode.events import RunRequest, RunStatus, tally
 from ansina.opencode.interventions import (
     OpencodeAction,
@@ -140,8 +145,10 @@ class OpencodeRunService:
         telemetry: OpencodeTelemetryWriter | None,
         settings: OpencodeSettings,
         clock: Clock = utc_now,
+        daily_sessions: DailySessionService | None = None,
     ) -> None:
         self._runner = runner
+        self._daily_sessions = daily_sessions
         self._repository = repository
         self._telemetry = telemetry
         self._settings = settings
@@ -236,7 +243,11 @@ class OpencodeRunService:
         return True
 
     async def submit(
-        self, request: RunRequest, *, retry_of: str | None = None
+        self,
+        request: RunRequest,
+        *,
+        retry_of: str | None = None,
+        use_daily_session: bool = False,
     ) -> OpencodeRun:
         """Validate, persist a `queued` row, emit the `submitted` telemetry line,
         then launch (and track) a background task that actually drives the run.
@@ -251,7 +262,20 @@ class OpencodeRunService:
         resubmits/continues via the already-reserved `opencode_runs.retry_of`
         column (see `0012_opencode_runs.sql`'s own "a later retry action's
         self-reference" comment).
+
+        `use_daily_session` (issue #96) puts the run into today's persisted OpenCode
+        session: `request.session_id` is filled from `DailySessionService` when one
+        exists. When none does, the run creates it and `_execute` records its id from
+        the first event that carries one. The day is fixed here, at submit time, so a
+        run that straddles midnight is still recorded against the day it was
+        submitted for. Passing it without a configured `DailySessionService`, or with
+        a request that already names a session, is a programming error
+        (`ValueError`), not a client one.
         """
+        if use_daily_session:
+            request, record_session_day = await self._resolve_daily_session(request)
+        else:
+            record_session_day = None
         if self._intake_paused:
             raise OpencodeIntakePausedError(
                 "opencode intake is paused — POST /opencode/intake/resume to "
@@ -284,10 +308,47 @@ class OpencodeRunService:
         if self._telemetry is not None:
             self._telemetry.record_submitted(run.id, run.session_id, request)
 
-        task = asyncio.create_task(self._execute(run.id, request))
+        task = asyncio.create_task(
+            self._execute(run.id, request, record_session_day=record_session_day)
+        )
         self._tasks[run.id] = task
         task.add_done_callback(functools.partial(self._forget_task, run_id=run.id))
         return run
+
+    async def _resolve_daily_session(
+        self, request: RunRequest
+    ) -> tuple[RunRequest, str | None]:
+        """`(request with today's session id filled in, None)` when today has an
+        active session; `(request unchanged, today's day)` when this run is the one
+        that must create it.
+        """
+        daily = self._daily_sessions
+        if daily is None:
+            raise ValueError("use_daily_session requires a DailySessionService")
+        if request.session_id is not None or request.continue_last:
+            raise ValueError(
+                "use_daily_session is mutually exclusive with session_id/continue_last"
+            )
+        day = daily.today()
+        session_id = await anyio.to_thread.run_sync(daily.session_for, day)
+        if session_id is None:
+            return request, day
+        return replace(request, session_id=session_id), None
+
+    def _record_daily_session(self, session_id: str, day: str) -> None:
+        """Called from the run's `on_event` callback, which must never throw into
+        the runner: a failed write is logged and the run carries on (the next daily
+        run simply finds no session and creates another). One small insert, once per
+        day, so it runs inline rather than through a thread.
+        """
+        assert self._daily_sessions is not None
+        try:
+            self._daily_sessions.record_created(session_id, day=day)
+        except sqlite3.Error:
+            logger.exception(
+                "daily session: could not record the session",
+                extra={"day": day},
+            )
 
     def _forget_task(self, _task: asyncio.Task[None], *, run_id: str) -> None:
         self._tasks.pop(run_id, None)
@@ -335,13 +396,23 @@ class OpencodeRunService:
             )
         )
 
-    async def _execute(self, run_id: str, request: RunRequest) -> None:
+    async def _execute(
+        self,
+        run_id: str,
+        request: RunRequest,
+        *,
+        record_session_day: str | None = None,
+    ) -> None:
         """Drives one run end to end: `running` -> `AgentRunner.run()` -> a terminal
         status. `asyncio.CancelledError` is caught *around the whole body*, not just
         the `run()` call — a cancellation delivered before the `running` transition
         even completes must still record `cancelled`, never leave a row stuck
         `queued` forever.
+
+        `record_session_day` (issue #96) is set only for a daily run that must create
+        its day's session: the first event carrying a session id is recorded, once.
         """
+        pending_day = record_session_day
         start = self._clock()
         counters = {
             "event_count": 0,
@@ -354,6 +425,10 @@ class OpencodeRunService:
                 self._telemetry.record_started(run_id, request.session_id)
 
             def on_event(event: RunEvent) -> None:
+                nonlocal pending_day
+                if pending_day is not None and event.session_id is not None:
+                    day, pending_day = pending_day, None
+                    self._record_daily_session(event.session_id, day)
                 counters["event_count"] += 1
                 tool_calls, denials = tally(event)
                 counters["tool_call_count"] += tool_calls
@@ -593,4 +668,7 @@ def build_opencode_run_service(
         repository=OpencodeRunRepository(db),
         telemetry=telemetry,
         settings=settings.opencode,
+        daily_sessions=DailySessionService(
+            OpencodeSessionRepository(db), timezone=settings.opencode.zone
+        ),
     )

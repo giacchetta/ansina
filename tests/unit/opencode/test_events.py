@@ -380,3 +380,46 @@ def test_tally_of_unclassified_and_result_events_is_zero() -> None:
     ):
         event = RunEvent(type=event_type, raw_type="x", payload="{}", sequence=0)
         assert tally(event) == (0, 0)
+
+
+# --- issue #96: RunEvent.session_id -------------------------------------------------
+
+
+def test_session_id_comes_from_the_sse_data_field() -> None:
+    line = next(
+        raw[len("data:") :].strip()
+        for raw in (_FIXTURES / "sse_succeeded.txt").read_text().splitlines()
+        if raw.startswith("data:") and '"sessionID"' in raw
+    )
+
+    event = parse_run_event(line, max_event_bytes=65_536, sequence=0)
+
+    assert event is not None
+    assert event.session_id == "ses_dc32cc8bcffecw0xOq2EYeGykk"
+
+
+def test_session_id_survives_payload_truncation() -> None:
+    line = json.dumps({"type": "x", "data": {"sessionID": "ses_1"}, "pad": "a" * 500})
+
+    event = parse_run_event(line, max_event_bytes=32, sequence=0)
+
+    assert event is not None
+    assert event.session_id == "ses_1"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"type": "x"}',
+        '{"type": "x", "sessionID": "ses_cli_shape_is_not_read"}',
+        '{"type": "x", "data": {"sessionID": ""}}',
+        '{"type": "x", "data": {"sessionID": 7}}',
+        '{"type": "x", "data": "not-a-dict"}',
+        '{"type": "x", "data": {"sessionID": null}}',
+    ],
+)
+def test_session_id_is_none_when_absent_or_not_a_string(line: str) -> None:
+    event = parse_run_event(line, max_event_bytes=65_536, sequence=0)
+
+    assert event is not None
+    assert event.session_id is None

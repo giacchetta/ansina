@@ -3,10 +3,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import sqlite3
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -15,6 +19,10 @@ from ansina.errors import (
     OpencodeBusyError,
     OpencodeIntakePausedError,
     OpencodeRunFailedError,
+)
+from ansina.opencode.daily_session import (
+    DailySessionService,
+    OpencodeSessionRepository,
 )
 from ansina.opencode.events import (
     RunEvent,
@@ -840,3 +848,201 @@ def test_record_intervention_telemetry_writes_a_line(
     assert lines[-1]["action"] == "pause_intake"
     assert lines[-1]["outcome"] == "applied"
     assert lines[-1]["detail"] == "paused"
+
+
+# --- issue #96: the daily session path ----------------------------------------------
+
+
+def _session_event(session_id: str | None) -> RunEvent:
+    return RunEvent(
+        type=RunEventType.OTHER,
+        raw_type="session.text.ended",
+        payload="{}",
+        sequence=0,
+        session_id=session_id,
+    )
+
+
+class _Clock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def _daily_service(
+    db: Database,
+    tmp_path: Path,
+    *,
+    runner: object,
+    clock: _Clock,
+    timezone: ZoneInfo | None = None,
+) -> tuple[OpencodeRunService, OpencodeSessionRepository]:
+    sessions = OpencodeSessionRepository(db)
+    service = OpencodeRunService(
+        runner=runner,  # type: ignore[arg-type]
+        repository=OpencodeRunRepository(db),
+        telemetry=_telemetry_writer(tmp_path),
+        settings=_opencode_settings(),
+        clock=clock,
+        daily_sessions=DailySessionService(sessions, timezone=timezone, clock=clock),
+    )
+    return service, sessions
+
+
+async def _submit_and_finish(service: OpencodeRunService, prompt: str) -> str:
+    run = await service.submit(RunRequest(prompt=prompt), use_daily_session=True)
+    await _wait_until(
+        lambda: service.repository.get(run.id).status == "succeeded"  # type: ignore[union-attr]
+    )
+    return run.id
+
+
+async def test_two_daily_runs_on_one_day_share_a_session_id(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    await _submit_and_finish(service, "first")
+    clock.now = datetime(2026, 5, 1, 15, 0, tzinfo=UTC)
+    second_id = await _submit_and_finish(service, "second")
+
+    assert runner.calls[0].session_id is None
+    assert runner.calls[1].session_id == "ses_1"
+    assert service.repository.get(second_id).session_id == "ses_1"  # type: ignore[union-attr]
+    stored = sessions.get_for_day("2026-05-01")
+    assert stored is not None and stored.id == "ses_1"
+
+
+async def test_a_daily_run_after_local_midnight_gets_a_new_session(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 2, 3, 59, tzinfo=UTC))  # 23:59 in New York
+    zone = ZoneInfo("America/New_York")
+    service, sessions = _daily_service(
+        db, tmp_path, runner=runner, clock=clock, timezone=zone
+    )
+    await _submit_and_finish(service, "evening")
+
+    clock.now = datetime(2026, 5, 2, 4, 1, tzinfo=UTC)  # 00:01 next local day
+    runner.events = [_session_event("ses_2")]
+    await _submit_and_finish(service, "after midnight")
+
+    assert runner.calls[1].session_id is None
+    first, second = (
+        sessions.get_for_day("2026-05-01"),
+        sessions.get_for_day("2026-05-02"),
+    )
+    assert first is not None and first.id == "ses_1"
+    assert second is not None and second.id == "ses_2"
+
+
+async def test_a_session_is_recorded_only_from_the_first_event_carrying_an_id(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(
+        events=[_session_event(None), _session_event("ses_1"), _session_event("ses_x")]
+    )
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    await _submit_and_finish(service, "go")
+
+    stored = sessions.get_for_day("2026-05-01")
+    assert stored is not None and stored.id == "ses_1"
+
+
+async def test_a_daily_run_whose_events_never_carry_an_id_records_nothing(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event(None)])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    await _submit_and_finish(service, "go")
+
+    assert sessions.get_for_day("2026-05-01") is None
+
+
+async def test_a_run_without_use_daily_session_never_touches_the_table(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    run = await service.submit(RunRequest(prompt="plain"))
+    await _wait_until(
+        lambda: service.repository.get(run.id).status == "succeeded"  # type: ignore[union-attr]
+    )
+
+    assert sessions.get_for_day("2026-05-01") is None
+
+
+async def test_use_daily_session_requires_a_daily_session_service(
+    db: Database, tmp_path: Path
+) -> None:
+    service, _ = _service(db, tmp_path, runner=_FakeAgentRunner())
+
+    with pytest.raises(ValueError, match="DailySessionService"):
+        await service.submit(RunRequest(prompt="x"), use_daily_session=True)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        RunRequest(prompt="x", session_id="ses_9"),
+        RunRequest(prompt="x", continue_last=True),
+    ],
+)
+async def test_use_daily_session_refuses_a_request_that_names_a_session(
+    db: Database, tmp_path: Path, request_: RunRequest
+) -> None:
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, _ = _daily_service(db, tmp_path, runner=_FakeAgentRunner(), clock=clock)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        await service.submit(request_, use_daily_session=True)
+
+
+async def test_a_failed_session_write_is_logged_and_the_run_still_completes(
+    db: Database, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, _ = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    def boom(*_args: object, **_kwargs: object) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    service._daily_sessions.record_created = boom  # type: ignore[union-attr,method-assign]
+    with caplog.at_level(logging.ERROR):
+        run_id = await _submit_and_finish(service, "go")
+
+    assert service.repository.get(run_id).status == "succeeded"  # type: ignore[union-attr]
+    assert any("could not record the session" in r.getMessage() for r in caplog.records)
+
+
+def test_build_opencode_run_service_wires_the_daily_session_service(
+    tmp_path: Path, db: Database
+) -> None:
+    settings = Settings(
+        telemetry=TelemetrySettings(enabled=True),
+        opencode=_opencode_settings(
+            workspace_dir=tmp_path / "workspace", timezone="Europe/Madrid"
+        ),
+    )
+
+    service = build_opencode_run_service(
+        settings,
+        db=db,
+        runner_factory=lambda _settings: _FakeAgentRunner(),
+        telemetry_factory=lambda _settings: _telemetry_writer(tmp_path),
+    )
+
+    assert service is not None
+    assert service._daily_sessions is not None
