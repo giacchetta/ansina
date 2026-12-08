@@ -17,7 +17,7 @@ from ansina.auth.repositories import (
     UserRepository,
 )
 from ansina.config import Settings, load_settings
-from ansina.opencode.events import RunOutcome, RunRequest
+from ansina.opencode.events import CompactOutcome, RunOutcome, RunRequest
 from ansina.opencode.events import RunStatus as OpencodeRunStatus
 from ansina.opencode.repository import OpencodeRunRepository
 from ansina.opencode.runner import OnEvent
@@ -43,6 +43,9 @@ class _FakeAgentRunner:
             events_skipped=0,
             duration_seconds=0.1,
         )
+
+    async def compact(self, session_id: str) -> CompactOutcome:
+        return CompactOutcome(True)
 
 
 @pytest.fixture

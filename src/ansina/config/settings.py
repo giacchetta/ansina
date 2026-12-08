@@ -1216,6 +1216,13 @@ AGENDA_WEEKDAY_NAMES = (
 # brace in it is a load error, so a typo (`{dat}`) can never ship.
 AGENDA_DATE_PLACEHOLDER = "{date}"
 AGENDA_WEEKDAY_PLACEHOLDER = "{weekday}"
+# Appended to a day's kickoff prompt when the previous day left no compacted session to
+# fork (its handoff or compaction failed, or it was never closed). Fixed text, never
+# model-authored; defined here so the load-time length check can count it.
+AGENDA_NO_SUMMARY_NOTE = (
+    "Note: there is no summary of the previous working day (its end-of-day handoff "
+    "did not complete), so this session starts without that context."
+)
 _AGENDA_CLOCK = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -1566,8 +1573,16 @@ class OpencodeSettings(BaseModel):
         problems = [
             f"opencode.agenda.{name}: renders to up to {length} characters, over "
             f"opencode.max_prompt_chars ({self.max_prompt_chars})"
-            for name in ("kickoff_prompt", "continue_prompt", "handoff_prompt")
-            if (length := _agenda_worst_case_length(getattr(self.agenda, name)))
+            for name, extra in (
+                # An enabled agenda's kickoff may carry the "no summary" note on top.
+                (
+                    "kickoff_prompt",
+                    len(AGENDA_NO_SUMMARY_NOTE) + 2 if self.agenda.enabled else 0,
+                ),
+                ("continue_prompt", 0),
+                ("handoff_prompt", 0),
+            )
+            if (length := _agenda_worst_case_length(getattr(self.agenda, name)) + extra)
             > self.max_prompt_chars
         ]
         if problems:

@@ -105,6 +105,74 @@ def test_mark_compacted_refuses_an_unknown_or_already_compacted_session(
         repository.mark_compacted("missing", compacted_at=iso(_NOW))
 
 
+def test_mark_closed_moves_active_to_closed_and_records_why(db: Database) -> None:
+    repository = OpencodeSessionRepository(db)
+    repository.create(session_id="ses_1", day="2026-05-01", created_at=iso(_NOW))
+
+    session = repository.mark_closed("ses_1", closed_at=iso(_NOW), detail="no model")
+
+    assert session.status == "closed"
+    assert session.closed_at == iso(_NOW)
+    assert session.close_detail == "no model"
+    assert session.compacted_at is None
+    assert repository.get_for_day("2026-05-01") == session
+
+
+def test_a_fresh_session_has_no_close_record(db: Database) -> None:
+    session = OpencodeSessionRepository(db).create(
+        session_id="ses_1", day="2026-05-01", created_at=iso(_NOW)
+    )
+
+    assert (session.closed_at, session.close_detail) == (None, "")
+
+
+def test_mark_closed_refuses_an_unknown_or_already_ended_session(db: Database) -> None:
+    repository = OpencodeSessionRepository(db)
+    repository.create(session_id="ses_1", day="2026-05-01", created_at=iso(_NOW))
+    repository.create(session_id="ses_2", day="2026-05-02", created_at=iso(_NOW))
+    repository.mark_closed("ses_1", closed_at=iso(_NOW), detail="x")
+    repository.mark_compacted("ses_2", compacted_at=iso(_NOW))
+
+    for session_id in ("ses_1", "ses_2", "missing"):
+        with pytest.raises(AssertionError):
+            repository.mark_closed(session_id, closed_at=iso(_NOW), detail="again")
+
+
+def test_list_active_is_the_active_sessions_oldest_day_first(db: Database) -> None:
+    repository = OpencodeSessionRepository(db)
+    for session_id, day in (
+        ("c", "2026-05-03"),
+        ("a", "2026-05-01"),
+        ("b", "2026-05-02"),
+    ):
+        repository.create(session_id=session_id, day=day, created_at=iso(_NOW))
+    repository.mark_compacted("b", compacted_at=iso(_NOW))
+
+    assert [s.id for s in repository.list_active()] == ["a", "c"]
+
+
+def test_list_active_is_empty_with_no_sessions(db: Database) -> None:
+    assert OpencodeSessionRepository(db).list_active() == []
+
+
+def test_latest_before_is_the_newest_earlier_day_whatever_its_status(
+    db: Database,
+) -> None:
+    repository = OpencodeSessionRepository(db)
+    for session_id, day in (
+        ("a", "2026-05-01"),
+        ("b", "2026-05-02"),
+        ("c", "2026-05-04"),
+    ):
+        repository.create(session_id=session_id, day=day, created_at=iso(_NOW))
+    repository.mark_closed("b", closed_at=iso(_NOW), detail="x")
+
+    before = repository.latest_before("2026-05-04")
+    assert before is not None and (before.id, before.status) == ("b", "closed")
+    assert repository.latest_before("2026-05-02") is not None
+    assert repository.latest_before("2026-05-01") is None
+
+
 def test_status_check_constraint_rejects_an_unknown_status(db: Database) -> None:
     import sqlite3
 
@@ -249,3 +317,27 @@ def test_restarting_keeps_todays_session(tmp_path: Path) -> None:
         assert restarted.session_for(restarted.today()) == "ses_1"
     finally:
         second.close()
+
+
+# --- issue #101: previous_session() and seeded_from ---------------------------------
+
+
+def test_previous_session_is_the_newest_earlier_day(db: Database) -> None:
+    service, repository = _service(db)
+    repository.create(session_id="ses_0", day="2026-04-30", created_at=iso(_NOW))
+    repository.create(session_id="ses_1", day="2026-05-01", created_at=iso(_NOW))
+
+    previous = service.previous_session("2026-05-02")
+    assert previous is not None and previous.id == "ses_1"
+    previous = service.previous_session("2026-05-01")
+    assert previous is not None and previous.id == "ses_0"
+    assert service.previous_session("2026-04-30") is None
+
+
+def test_record_created_can_record_the_session_it_forked(db: Database) -> None:
+    service, repository = _service(db)
+
+    assert service.record_created("ses_2", day="2026-05-02", seeded_from="ses_1")
+
+    stored = repository.get_for_day("2026-05-02")
+    assert stored is not None and stored.seeded_from == "ses_1"

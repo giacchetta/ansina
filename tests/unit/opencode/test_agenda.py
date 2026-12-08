@@ -209,3 +209,42 @@ def test_prompt_text_is_otherwise_untouched() -> None:
 def test_prompt_rendering_requires_an_aware_datetime() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         _agenda().kickoff(datetime(2026, 5, 4, 12, 0))
+
+
+# --- issue #101: day_has_ended -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        (datetime(2026, 5, 4, 9, 0, tzinfo=UTC), False),  # the day has barely begun
+        (datetime(2026, 5, 4, 17, 59, 59, tzinfo=UTC), False),  # one second to go
+        (datetime(2026, 5, 4, 18, 0, tzinfo=UTC), True),  # work_end is exclusive
+        (datetime(2026, 5, 4, 23, 59, tzinfo=UTC), True),
+        (datetime(2026, 5, 5, 0, 0, tzinfo=UTC), True),  # a later date, always over
+        (datetime(2026, 5, 7, 9, 0, tzinfo=UTC), True),  # a daemon down for days
+        (datetime(2026, 5, 3, 23, 0, tzinfo=UTC), False),  # an earlier date
+    ],
+)
+def test_day_has_ended(now: datetime, expected: bool) -> None:
+    assert _agenda().day_has_ended("2026-05-04", now) is expected
+
+
+def test_day_has_ended_uses_the_local_wall_clock() -> None:
+    agenda = _agenda(timezone="America/New_York")
+    # 21:59 UTC is 17:59 in New York (EDT): still the working day there ...
+    assert not agenda.day_has_ended(
+        "2026-05-04", datetime(2026, 5, 4, 21, 59, tzinfo=UTC)
+    )
+    # ... and 22:00 UTC is 18:00 local: over.
+    assert agenda.day_has_ended("2026-05-04", datetime(2026, 5, 4, 22, 0, tzinfo=UTC))
+    # 02:00 UTC on the 5th is still the evening of the 4th in New York, so a day
+    # that began at that local date has ended (past 18:00) but "the 5th" has not.
+    assert not agenda.day_has_ended(
+        "2026-05-05", datetime(2026, 5, 5, 2, 0, tzinfo=UTC)
+    )
+
+
+def test_day_has_ended_requires_an_aware_datetime() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        _agenda().day_has_ended("2026-05-04", datetime(2026, 5, 4, 19, 0))

@@ -14,7 +14,7 @@ two placeholders `{date}` and `{weekday}`; no model ever edits them.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, tzinfo
+from datetime import date, datetime, time, tzinfo
 from typing import Self
 
 from ansina.config.settings import (
@@ -64,6 +64,18 @@ class Agenda:
         return (
             local.weekday() in self.work_days
             and self.work_start <= local.time() < self.work_end
+        )
+
+    def day_has_ended(self, day: str, now: datetime) -> bool:
+        """Whether the working day `day` (`YYYY-MM-DD`, a local date) is over at `now`:
+        a later local date, or the same date at or after `work_end`. This is when
+        the end-of-day step closes that day's session, and it stays true forever
+        after, so a daemon that was down at `work_end` catches up when it returns.
+        """
+        local = self._local(now)
+        ended_on = date.fromisoformat(day)
+        return local.date() > ended_on or (
+            local.date() == ended_on and local.time() >= self.work_end
         )
 
     def kickoff(self, now: datetime) -> str:

@@ -36,5 +36,6 @@ Current state only.
   - `0014` `opencode_server_process` (single row `id = 1`: pid, `ps` start time, argv, port of the supervised server; crash-recovery proof of ownership)
   - `0015` `opencode_sessions` (one row per local calendar day: `id` = the OpenCode session id, `day` UNIQUE `YYYY-MM-DD` in `[opencode] timezone`, `compacted_at`, `seeded_from`, `status` `active`/`compacted`/`closed`; no FK on `seeded_from`)
   - `0016` `heart_journal.agenda_outcome` (`started`/`gated`/`error`) + `agenda_gate` (a `StartGate` value), and `opencode_runs.origin` (`manual` default / `intervention` / `agenda`)
+  - `0017` `opencode_sessions.closed_at` + `close_detail` (how an ended day closed uncompacted; `status = 'closed'`)
 - `opencode_runs` is the one **mutable** status table (lifecycle `queued`/`running`/`succeeded`/`failed`/`timeout`/`cancelled`) apart from the narrow `opencode_sessions.status`; every other table is append-only or a narrow snapshot. The append-only trace of a run is the `kind=opencode/` telemetry stream.
 - Add columns with plain `ALTER TABLE ... ADD COLUMN`; widening an existing CHECK needs the table-rebuild procedure.

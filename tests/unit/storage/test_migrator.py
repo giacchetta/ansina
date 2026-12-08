@@ -49,6 +49,7 @@ def test_fresh_database_reaches_the_latest_version(db: Database) -> None:
         (14, "opencode_server_process"),
         (15, "opencode_sessions"),
         (16, "heart_journal_agenda_start"),
+        (17, "opencode_sessions_close"),
     ]
 
 
@@ -74,6 +75,7 @@ def test_second_run_is_idempotent(db: Database) -> None:
         14,
         15,
         16,
+        17,
     ]
 
 

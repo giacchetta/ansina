@@ -75,11 +75,14 @@ from ansina.heart import (
 )
 from ansina.logging import get_logger
 from ansina.opencode import (
+    DayCloser,
+    DayCloserFactory,
     OpencodeRunRepository,
     OpencodeRunService,
     OpencodeRunServiceFactory,
     OpencodeServer,
     OpencodeServerFactory,
+    build_day_closer,
     build_opencode_run_service,
     build_opencode_server,
 )
@@ -105,6 +108,7 @@ def create_app(
     telemetry_factory: TelemetrySamplerFactory = build_telemetry_sampler,
     opencode_factory: OpencodeRunServiceFactory = build_opencode_run_service,
     opencode_server_factory: OpencodeServerFactory = build_opencode_server,
+    day_closer_factory: DayCloserFactory = build_day_closer,
 ) -> FastAPI:
     """Build the FastAPI application. Loads `Settings` via `load_settings()` when none
     is given — tests and `python -m ansina` both pass an already-loaded one instead, so
@@ -157,6 +161,10 @@ def create_app(
     `opencode` above is not `None` (so a failed preflight starts no server either),
     and `app.state.opencode_server` is `None` otherwise. Unlike every factory above
     it spawns nothing at build time — the lifespan starts it.
+    `day_closer_factory` (default `ansina.opencode.end_of_day.build_day_closer`, issue
+    #101) builds the end-of-day handoff and compaction; it is only called when
+    `opencode` above is not `None`, returns `None` unless `[opencode.agenda] enabled`,
+    and is independent of the Heart. The lifespan starts it after the server.
     """
     resolved_settings = settings if settings is not None else load_settings()
     readiness = Readiness()
@@ -223,6 +231,12 @@ def create_app(
         opencode_server = opencode_server_factory(
             resolved_settings, db=db, on_refused=opencode.pause_intake
         )
+
+    # Issue #101: Ansina's own end-of-day step, not a Heart duty, so it needs only the
+    # run service. Spawns nothing here; the lifespan starts it.
+    day_closer: DayCloser | None = None
+    if opencode is not None:
+        day_closer = day_closer_factory(resolved_settings, db=db, target=opencode)
 
     tick_loop: TickController | None = None
     if heart is not None and resolved_settings.heart.tick.enabled:
@@ -317,6 +331,12 @@ def create_app(
         if opencode_server is not None:
             await opencode_server.start()
             readiness.register("opencode_server", opencode_server.is_healthy)
+        # Issue #101: after the server, since its handoff run and compaction talk to
+        # it. A day left open by a daemon that was down at `work_end` is closed on
+        # the first pass. No `/readyz` check: its failures are per-day, journaled on
+        # the session row, and never affect daemon health.
+        if day_closer is not None:
+            await day_closer.start()
         readiness.register("startup", lambda: True)
         try:
             yield
@@ -329,6 +349,11 @@ def create_app(
                 await telemetry.stop()
             if tick_loop is not None:
                 await tick_loop.stop()
+            # Issue #101: before the run service stops, so a handoff in flight is
+            # abandoned (its session stays `active` and the next boot closes it)
+            # rather than recorded as a failed day.
+            if day_closer is not None:
+                await day_closer.stop()
             if heart is not None:
                 heart.unload()
             if brain is not None:

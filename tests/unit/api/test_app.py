@@ -688,6 +688,7 @@ def test_lifespan_migrates_and_closes_the_database(app: FastAPI) -> None:
             14,
             15,
             16,
+            17,
         ]
 
     # Outside the `with` block, lifespan shutdown has run — the database is closed.
@@ -1097,3 +1098,88 @@ def test_readyz_is_not_ready_while_the_opencode_server_is_unhealthy(
 
     assert response.status_code == 503
     assert response.json()["checks"]["opencode_server"] is False
+
+
+# --- issue #101: the end-of-day closer ----------------------------------------
+
+
+class _StubDayCloser:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+
+    async def start(self) -> None:
+        self._events.append("closer_start")
+
+    async def stop(self) -> None:
+        self._events.append("closer_stop")
+
+
+def test_the_day_closer_is_built_for_the_run_service_and_ordered_around_it(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started once the server is up (its handoff talks to it), stopped before the
+    run service so a handoff in flight is abandoned, not recorded as a failed day.
+    """
+    settings = _opencode_settings(tmp_cwd, monkeypatch)
+    events: list[str] = []
+    service = _StubOpencodeService(events)
+    seen: dict[str, object] = {}
+
+    def _closer_factory(s: Settings, /, *, db: object, target: object) -> object:
+        seen["db"], seen["target"] = db, target
+        return _StubDayCloser(events)
+
+    app = create_app(
+        settings,
+        opencode_factory=lambda _settings, *, db: service,  # type: ignore[arg-type]
+        opencode_server_factory=lambda _settings, **_kw: _StubOpencodeServer(events),  # type: ignore[arg-type]
+        day_closer_factory=_closer_factory,  # type: ignore[arg-type]
+    )
+
+    assert seen["target"] is service
+    assert seen["db"] is app.state.db
+    with TestClient(app):
+        assert events == ["server_start", "closer_start"]
+
+    assert events == [
+        "server_start",
+        "closer_start",
+        "closer_stop",
+        "opencode_stop",
+        "server_stop",
+    ]
+
+
+def test_the_day_closer_factory_is_not_called_without_a_run_service(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _opencode_settings(tmp_cwd, monkeypatch)
+    called: list[object] = []
+
+    create_app(
+        settings,
+        opencode_factory=lambda _settings, *, db: None,
+        day_closer_factory=lambda *args, **kwargs: called.append(args),
+    )
+
+    assert called == []
+
+
+def test_the_default_day_closer_is_none_when_the_agenda_is_off(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _opencode_settings(tmp_cwd, monkeypatch)
+    events: list[str] = []
+
+    with TestClient(
+        create_app(
+            settings,
+            opencode_factory=lambda _settings, *, db: _StubOpencodeService(events),  # type: ignore[arg-type]
+            opencode_server_factory=lambda _settings, **_kw: _StubOpencodeServer(  # type: ignore[arg-type]
+                events
+            ),
+        )
+    ):
+        pass
+
+    assert "closer_start" not in events

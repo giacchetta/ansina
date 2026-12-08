@@ -462,10 +462,12 @@ handler at all), composed alongside `JournalDecisionHandler`/
 - **`nudge`** — resubmits a fixed, code-generated continuation prompt against a
   stalled run's own `--session`, since `AgentRunner` is one-shot per call with no
   interactive stdin to send more input to a still-running process.
-- **`compact`** — ships a real, verified `unsupported` outcome. A compact entry point
-  does exist (`POST /api/session/{id}/compact`, "Compact session" in the binary's own
-  `/openapi.json`), but nothing in Ansina calls it: the CLI never had a flag for it and
-  `OpencodeHttpRunner` does not use it. A documented no-op, not a silent gap.
+- **`compact`** — compacts the run's session on the supervised server
+  (`POST /api/session/{id}/compact`, then a wait for the compaction to finish). It is
+  `applied` when the compaction completes, `error` (with the reason) when it fails or
+  times out, and `declined` for a run that has no session. The policy never selects it
+  today (no signal reports context pressure); the end of the working day uses the same
+  call (see "End of day" below).
 - **`pause_intake`** — calls the exact same `OpencodeRunService.pause_intake()`
   method `POST /opencode/intake/pause` does.
 - **`escalate_to_brain`** — reuses `BrainEscalationHandler`'s own
@@ -481,7 +483,7 @@ issue #78's `OpencodeStateSource` already reports), bounded by three budgets
 Heart's own model output is consumed only as "act / don't act"
 (`TickDecision.ACT`) — never as the action or the target run id.
 
-Every attempt — applied, declined, unsupported, or errored — is journaled as a
+Every attempt — applied, declined, or errored — is journaled as a
 second `heart_journal` row (sharing the triggering tick's `tick_number`,
 `decision=act`; see `0013_heart_journal_opencode_intervention.sql`) and emitted
 as the `intervention` line in the `kind=opencode/` telemetry stream (reserved by
@@ -603,6 +605,39 @@ agenda_start = true
   `opencode_detail` says which prompt), `gated` (`agenda_gate` names the gate) or
   `error` (every gate passed but the run was still refused, for example intake was
   paused a moment later; `opencode_detail` has the reason).
+
+## End of day
+
+When `[opencode.agenda] enabled = true`, Ansina closes each working day by itself.
+This is a fixed time, not a Heart decision, and it runs even with the Heart off.
+
+- **At `work_end`** (checked every 30 seconds, and only while no run is queued or
+  running) Ansina sends your `handoff_prompt` as one run into that day's session, waits
+  for it, compacts the session, and records it as `compacted`. A day that ended while
+  the daemon was down is closed the same way when it comes back.
+- **The next morning's first run forks the compacted session**, so yesterday's
+  context carries over natively; no summary text is copied. The new session records
+  the one it came from (`opencode_sessions.seeded_from`).
+- **If the handoff run or the compaction fails, the day still closes.** The session is
+  recorded as `closed` with the reason (`close_detail`), the failure is logged as a
+  warning (`end of day: the day closed without a summary`), and nothing is retried.
+  The next kickoff starts a fresh session and its prompt ends with a fixed note that
+  no summary of the previous day exists. If you pause intake, the handoff is refused
+  and the day closes this way.
+- **If the daemon stops mid-handoff** the session stays `active` and the next boot
+  closes it.
+
+The handoff run counts toward the daily run and minutes caps like any run, but is
+never blocked by them.
+
+**Telemetry for a day.** Each run's `submitted` line in the `kind=opencode/` stream
+says who started it (`origin`: `manual`, `intervention` or `agenda`; the handoff is
+`agenda`). Every close writes one `day_close` line: `compacted` or `closed`, the reason,
+the handoff run's id and how long the compaction took. A run's lines name the session it
+ran in once it is known, so a fork's `submitted` line carries yesterday's session and
+its events carry the new one. Together these answer "did the day close, how, and did
+the next day continue from it" without opening the database. The live views are still
+`GET /opencode/runs`, `GET /heart/journal` and the `opencode_sessions` table.
 
 ## Config reference
 

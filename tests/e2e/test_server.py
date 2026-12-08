@@ -1479,8 +1479,9 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
         # #77); (13,) = the heart_journal opencode-intervention columns (issue #79);
         # (14,) = the opencode_server_process table (issue #107); (15,) = the
         # opencode_sessions table (issue #96); (16,) = the heart_journal agenda-start
-        # columns + opencode_runs.origin (issue #99) — bump this alongside
-        # `storage/migrations/` whenever a new migration lands.
+        # columns + opencode_runs.origin (issue #99); (17,) = the opencode_sessions
+        # close columns (issue #101) — bump this alongside `storage/migrations/`
+        # whenever a new migration lands.
         assert rows == [
             (1,),
             (2,),
@@ -1498,6 +1499,7 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
             (14,),
             (15,),
             (16,),
+            (17,),
         ]
 
     # Boot again against the same tmp_path (same ansina.toml, same db file).
@@ -1525,6 +1527,7 @@ def test_migration_survives_a_restart(tmp_path: Path) -> None:
             (14,),
             (15,),
             (16,),
+            (17,),
         ]
 
 

@@ -25,6 +25,7 @@ from ansina.opencode.agenda import Agenda
 from ansina.opencode.agenda_gates import AgendaGates, StartGate
 from ansina.opencode.daily_session import DailySessionService, OpencodeSessionRepository
 from ansina.opencode.events import (
+    CompactOutcome,
     RunEvent,
     RunEventType,
     RunOutcome,
@@ -502,6 +503,9 @@ class _ScriptedRunner:
             events_skipped=0,
             duration_seconds=0.1,
         )
+
+    async def compact(self, session_id: str) -> CompactOutcome:
+        return CompactOutcome(True)
 
 
 async def _wait_until_succeeded(

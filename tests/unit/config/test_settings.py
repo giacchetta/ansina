@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from ansina.config import ConfigError, load_settings
 from ansina.config.settings import (
+    AGENDA_NO_SUMMARY_NOTE,
     CorsSettings,
     EncryptionSettings,
     FaultInjectionSettings,
@@ -2596,23 +2597,46 @@ def test_opencode_agenda_accepts_both_placeholders_repeated() -> None:
 
 
 def test_opencode_agenda_prompts_are_capped_by_max_prompt_chars() -> None:
-    fits = _agenda(kickoff_prompt="x" * 90 + "{date}")  # renders to exactly 100
+    fits = _agenda(
+        enabled=False, continue_prompt="x" * 90 + "{date}"
+    )  # renders to exactly 100
 
     OpencodeSettings(max_prompt_chars=100, agenda=fits)
 
-    with pytest.raises(ConfigError, match=r"agenda\.kickoff_prompt.*max_prompt_chars"):
+    with pytest.raises(ConfigError, match=r"agenda\.continue_prompt.*max_prompt_chars"):
         OpencodeSettings(
             max_prompt_chars=100,
-            agenda=_agenda(kickoff_prompt="x" * 91 + "{date}"),
+            agenda=_agenda(enabled=False, continue_prompt="x" * 91 + "{date}"),
         )
 
 
 def test_opencode_agenda_cap_counts_the_longest_weekday() -> None:
     template = "x" * 91 + "{weekday}"  # "Wednesday" (9) makes this 100
 
-    OpencodeSettings(max_prompt_chars=100, agenda=_agenda(kickoff_prompt=template))
+    agenda = _agenda(enabled=False, handoff_prompt=template)
+
+    OpencodeSettings(max_prompt_chars=100, agenda=agenda)
     with pytest.raises(ConfigError, match="max_prompt_chars"):
-        OpencodeSettings(max_prompt_chars=99, agenda=_agenda(kickoff_prompt=template))
+        OpencodeSettings(max_prompt_chars=99, agenda=agenda)
+
+
+def test_opencode_agenda_kickoff_cap_leaves_room_for_the_no_summary_note() -> None:
+    room = len(AGENDA_NO_SUMMARY_NOTE) + 2  # the note and its blank-line separator
+    kickoff = "x" * 90 + "{date}"  # renders to exactly 100
+
+    OpencodeSettings(
+        max_prompt_chars=100 + room, agenda=_agenda(kickoff_prompt=kickoff)
+    )
+    with pytest.raises(ConfigError, match=r"agenda\.kickoff_prompt.*max_prompt_chars"):
+        OpencodeSettings(
+            max_prompt_chars=99 + room, agenda=_agenda(kickoff_prompt=kickoff)
+        )
+
+
+def test_opencode_agenda_disabled_reserves_no_room_for_the_note() -> None:
+    agenda = _agenda(enabled=False, kickoff_prompt="x" * 90 + "{date}")
+
+    OpencodeSettings(max_prompt_chars=100, agenda=agenda)
 
 
 def test_opencode_agenda_loads_from_toml(clean_env: None, tmp_cwd: Path) -> None:

@@ -17,7 +17,13 @@ import pytest
 
 from ansina.config.settings import OpencodeSettings, Settings, TelemetrySettings
 from ansina.errors import OpencodeBusyError, OpencodeRunFailedError
-from ansina.opencode.events import RunEvent, RunEventType, RunRequest, RunStatus
+from ansina.opencode.events import (
+    CompactOutcome,
+    RunEvent,
+    RunEventType,
+    RunRequest,
+    RunStatus,
+)
 from ansina.opencode.http_runner import OpencodeHttpRunner
 from ansina.opencode.runner import AgentRunner
 from ansina.opencode.server import process_password
@@ -528,6 +534,23 @@ async def test_fork_continues_in_a_forked_session(tmp_path: Path) -> None:
     assert server.paths()[-1] == "POST /api/session/ses_fork/prompt"
 
 
+async def test_forking_an_empty_session_fails_the_run(tmp_path: Path) -> None:
+    """A real v2.1.4 server refuses to fork a session with no history (400,
+    `empty_session`, `fork_empty_session.json`); the run fails, it does not raise.
+    """
+    server = _Server("")
+    server.overrides[("POST", "/api/session/ses_old/fork")] = httpx.Response(
+        400, text=_fixture("fork_empty_session.json")
+    )
+    request = RunRequest(prompt="p", session_id="ses_old", fork=True)
+
+    status, _, outcome = await _run(_runner(tmp_path, server), request)
+
+    assert status is RunStatus.FAILED
+    assert "400" in outcome.error
+    assert not any(path.endswith("/prompt") for path in server.paths())
+
+
 async def test_continue_last_uses_the_newest_session(tmp_path: Path) -> None:
     server = _Server(
         _data("server.connected", None)
@@ -615,6 +638,8 @@ def test_every_route_the_runner_calls_is_in_the_pinned_openapi_capture() -> None
         "/api/session/{sessionID}/fork": {"post"},
         "/api/session/{sessionID}/agent": {"post"},
         "/api/session/{sessionID}/model": {"post"},
+        "/api/session/{sessionID}/compact": {"post"},
+        "/api/session/{sessionID}/message": {"get"},
         "/api/event": {"get"},
         "/api/info": {"get"},
     }
@@ -622,3 +647,180 @@ def test_every_route_the_runner_calls_is_in_the_pinned_openapi_capture() -> None
     assert spec["info"]["description"].startswith("Experimental")
     for path, methods in used.items():
         assert methods <= set(spec["paths"][path]), path
+
+
+# --- issue #101: compact() ----------------------------------------------------------
+#
+# The compact response, an empty message list and the fork-of-empty error are real
+# v2.1.4 captures (`compact_admitted.json`, `compaction_messages_empty.json`,
+# `fork_empty_session.json`). The `running`/`completed`/`failed` compaction messages
+# are built from the pinned OpenAPI schema (`Session.Message.Compaction.*`): a real
+# compaction needs a model provider, which the capture host did not have.
+
+
+def _compaction(message_id: str, status: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "type": "compaction",
+        "id": message_id,
+        "status": status,
+        "reason": "manual",
+        "time": {"created": 1},
+        **fields,
+    }
+
+
+class _CompactServer:
+    """Answers `POST .../compact` with the real capture and each `GET .../message`
+    with the next scripted body (the last one repeats).
+    """
+
+    def __init__(self, *polls: Any, compact_status: int = 200) -> None:
+        self.polls = list(polls)
+        self.compact_status = compact_status
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.method == "POST":
+            if self.compact_status != 200:
+                return httpx.Response(
+                    self.compact_status, json={"_tag": "ConflictError"}
+                )
+            return httpx.Response(200, text=_fixture("compact_admitted.json"))
+        body = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        if isinstance(body, str):
+            return httpx.Response(200, text=body)
+        return httpx.Response(200, json={"data": body, "cursor": {}})
+
+
+def _compact_runner(
+    tmp_path: Path, server: _CompactServer, **opencode_kwargs: Any
+) -> OpencodeHttpRunner:
+    return OpencodeHttpRunner(
+        _settings(tmp_path, **opencode_kwargs),
+        transport=httpx.MockTransport(server),
+        password=lambda: "pw-test",
+        compact_poll_seconds=0.001,
+    )
+
+
+async def test_compact_admits_then_waits_for_the_new_compaction_to_complete(
+    tmp_path: Path,
+) -> None:
+    server = _CompactServer(
+        [],  # before the request: no compaction yet
+        [_compaction("msg_1", "running", summary="")],
+        [_compaction("msg_1", "completed", summary="what happened today")],
+    )
+
+    outcome = await _compact_runner(tmp_path, server).compact("ses_1")
+
+    assert outcome == CompactOutcome(True)
+    assert [f"{r.method} {r.url.path}" for r in server.requests][:2] == [
+        "GET /api/session/ses_1/message",
+        "POST /api/session/ses_1/compact",
+    ]
+    assert json.loads(server.requests[1].content) == {}
+    assert server.requests[0].url.params["type"] == "compaction"
+    assert server.requests[0].url.params["order"] == "desc"
+    assert server.requests[0].url.params["limit"] == "1"
+    assert server.requests[0].headers["authorization"].startswith("Basic ")
+
+
+async def test_an_older_completed_compaction_is_not_mistaken_for_the_new_one(
+    tmp_path: Path,
+) -> None:
+    old = _compaction("msg_old", "completed", summary="yesterday")
+    server = _CompactServer(
+        [old],
+        [old],  # admitted, but the new message has not appeared yet
+        [_compaction("msg_new", "failed", error={"type": "x", "message": "no model"})],
+    )
+
+    outcome = await _compact_runner(tmp_path, server).compact("ses_1")
+
+    assert outcome == CompactOutcome(False, "opencode compaction failed: no model")
+
+
+async def test_a_failed_compaction_without_a_message_uses_the_error_type(
+    tmp_path: Path,
+) -> None:
+    server = _CompactServer([], [_compaction("m", "failed", error={"type": "boom"})])
+
+    outcome = await _compact_runner(tmp_path, server).compact("ses_1")
+
+    assert outcome == CompactOutcome(False, "opencode compaction failed: boom")
+
+
+async def test_a_failed_compaction_without_any_error_still_fails(
+    tmp_path: Path,
+) -> None:
+    server = _CompactServer([], [_compaction("m", "failed")])
+
+    outcome = await _compact_runner(tmp_path, server).compact("ses_1")
+
+    assert outcome == CompactOutcome(False, "opencode compaction failed")
+
+
+async def test_a_session_with_nothing_to_compact_times_out(tmp_path: Path) -> None:
+    """The real server admits a compaction of an empty session and then produces no
+    compaction message at all.
+    """
+    server = _CompactServer(_fixture("compaction_messages_empty.json"))
+
+    outcome = await _compact_runner(tmp_path, server, run_timeout_seconds=0.05).compact(
+        "ses_1"
+    )
+
+    assert outcome.compacted is False
+    assert outcome.error is not None and "run_timeout_seconds=0.05" in outcome.error
+
+
+async def test_a_refused_admission_is_a_failed_outcome_not_an_exception(
+    tmp_path: Path,
+) -> None:
+    server = _CompactServer([], compact_status=409)
+
+    outcome = await _compact_runner(tmp_path, server).compact("ses_1")
+
+    assert outcome.compacted is False
+    assert outcome.error is not None and "409" in outcome.error
+
+
+async def test_an_unreachable_server_is_a_failed_outcome(tmp_path: Path) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    runner = OpencodeHttpRunner(
+        _settings(tmp_path),
+        transport=httpx.MockTransport(refuse),
+        password=lambda: "pw-test",
+    )
+
+    assert await runner.compact("ses_1") == CompactOutcome(False, "refused")
+
+
+async def test_a_non_object_message_listing_is_a_failed_outcome(
+    tmp_path: Path,
+) -> None:
+    server = _CompactServer("[1, 2]")
+
+    outcome = await _compact_runner(tmp_path, server).compact("ses_1")
+
+    assert outcome.compacted is False
+    assert outcome.error == "opencode server returned a non-object JSON body"
+
+
+async def test_odd_message_listings_are_ignored_until_a_real_one_arrives(
+    tmp_path: Path,
+) -> None:
+    server = _CompactServer(
+        [],
+        '{"data": "nope", "cursor": {}}',
+        ["not an object"],
+        [_compaction("m", "completed", summary="ok")],
+    )
+
+    assert await _compact_runner(tmp_path, server).compact("ses_1") == CompactOutcome(
+        True
+    )

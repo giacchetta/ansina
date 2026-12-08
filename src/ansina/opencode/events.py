@@ -125,6 +125,16 @@ class RunOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class CompactOutcome:
+    """The terminal result of `AgentRunner.compact()` — never an exception. `error`
+    is a human-readable reason, set whenever `compacted` is `False`.
+    """
+
+    compacted: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunRequest:
     """Everything one `AgentRunner.run()` call needs. `model`/`agent`/
     `auto_approve` are per-call overrides of `[opencode] model`/`agent`/

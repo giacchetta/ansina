@@ -18,7 +18,7 @@ from ansina.auth.repositories import (
     UserRepository,
 )
 from ansina.config import Settings, load_settings
-from ansina.opencode.events import RunEvent, RunOutcome, RunRequest
+from ansina.opencode.events import CompactOutcome, RunEvent, RunOutcome, RunRequest
 from ansina.opencode.events import RunStatus as OpencodeRunStatus
 from ansina.opencode.repository import OpencodeRunRepository
 from ansina.opencode.runner import OnEvent
@@ -59,6 +59,9 @@ class _FakeAgentRunner:
             on_event(event)
         return self.outcome
 
+    async def compact(self, session_id: str) -> CompactOutcome:
+        return CompactOutcome(True)
+
 
 class _HangingAgentRunner:
     """Never returns on its own — mirrors `test_service.py`'s own fake, used here
@@ -68,6 +71,9 @@ class _HangingAgentRunner:
     async def run(self, request: RunRequest, on_event: OnEvent) -> RunOutcome:
         await asyncio.Event().wait()
         raise AssertionError("unreachable — only ever cancelled, never finishes")
+
+    async def compact(self, session_id: str) -> CompactOutcome:
+        return CompactOutcome(True)
 
 
 @pytest.fixture
