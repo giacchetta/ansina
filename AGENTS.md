@@ -62,7 +62,7 @@ Package one-liners (not in a routed doc):
 - **Base deps** (installed on every CI leg): `argon2-cffi` (password hashing), `cryptography` (AES-GCM for TOTP secrets), `pyjwt[crypto]` (OIDC ID tokens), `httpx` (OIDC exchange), `openai` SDK (Brain, any OpenAI-compatible endpoint; never hardcode a vendor).
 - **Optional extras, never installed in CI**: `ansina[mlx]` (`mlx-lm`, `huggingface-hub`; Heart) and `ansina[s3]` (`boto3`; dev-tooling bucket upload, S3-compatible via `endpoint_url`, Cloudflare R2 verified; no ambient AWS credential chain).
 - **Vector** (external binary, Dev Mode sidecar): **pinned to 0.45.x** (later releases are rejected by R2).
-- **OpenCode** v2 (external CLI binary, Hands): consumed only via argv + line-delimited JSON; never a Python import.
+- **OpenCode** v2 (external binary, Hands): `--version` via argv plus one supervised loopback-only `opencode serve` driven over HTTP + SSE (`httpx`); never a Python import.
 - **`tui/` deps**: Typer, httpx, Textual, rich (client-only; never share a dependency graph with the daemon).
 - **Cross-repo CI**: `post-on-merge.yml` calls a reusable workflow in `giacchetta/giacchetta.github.io` (CI-time only).
 - Secrets are env-only everywhere (`SecretStr`; a secret in the TOML is a startup error).
@@ -77,5 +77,5 @@ Package one-liners (not in a routed doc):
 - **Control surface**: `ansina-tui` is the only operator UI, read-only in the TUI, with `ansina-tui api` reaching every route.
 - **Refused by design**: any chat channel / `ChannelId` abstraction, any Ansina-hosted WebUI (`docs/architecture/blueprint.md` §2).
 - **Subprocess policy**: the daemon shells out only in `ansina.dev` (once at boot) and `ansina.opencode` (`--version`, the supervised server, `ps` lookups). `telemetry` never shells out (`getrusage`, not `ps`); `heart.eval` (dev-tooling, shells to git) is never imported by the daemon runtime.
-- **Defaults**: `[heart]`, `[brain]`, `[opencode]`, `[telemetry]`, `[dev]`, `[security.oidc]`, `[security.cors]`, `[telemetry.s3]` are all `enabled = false` in the repository/CI default.
+- **Defaults**: `[heart]`, `[brain]`, `[opencode]`, `[opencode.agenda]`, `[telemetry]`, `[dev]`, `[security.oidc]`, `[security.cors]`, `[telemetry.s3]` are all `enabled = false` in the repository/CI default, as are `[heart.tick]`'s `escalate_to_brain`, `opencode_interventions` and `agenda_start`.
 - **Open gaps** (details in subsystem docs): no portable non-Apple Heart adapter, so a non-Apple host with Heart enabled fails at boot.

@@ -14,7 +14,10 @@ by issue [#76](https://github.com/giacchetta/ansina/issues/76) (a new
 own already-reserved `"intervention"` event — see "Opencode run event" below), and
 to `schema_version: 6` by issue
 [#101](https://github.com/giacchetta/ansina/issues/101) (`origin`, the session a run
-executes in, and the `"day_close"` event — see "Opencode run event" below).
+executes in, and the `"day_close"` event — see "Opencode run event" below). Issue
+[#102](https://github.com/giacchetta/ansina/issues/102) closes the same milestone's
+documentation without changing a shape: it states where `run_event` lines come from and
+what the soak `journal.json` carries.
 This document is the single source of truth for the shape of every artifact
 Ansina writes to its S3-compatible report bucket (`[telemetry.s3]`, issue #59).
 The machine-readable mirror of this exact document is `corpus-schema-v6.json` in
@@ -333,8 +336,11 @@ measurement-rig artifacts, not production traffic.
   line shape as "mirrored log line" (family 4) — see that section rather than a
   duplicate description here.
 - **`journal.json`** — the verbatim response body of `GET /heart/journal?limit=500`
-  at the end of the run (`JournalPage`, see family 2's own route below — this *is*
-  that same shape, just one captured page of it).
+  at the end of the run (`JournalPage` — this *is* that same shape, just one captured
+  page of it). Each entry also carries the `opencode_run_id`/`opencode_action`/
+  `opencode_outcome`/`opencode_detail` and `agenda_outcome`/`agenda_gate` fields, which
+  are `null` unless the Heart handler that fills them ran; the soak rig boots with them
+  all off.
 - **`soak-<date>.md`** — the rendered report (`scripts/heart_soak_report.py`):
   prose sections (RSS, tick duration, scheduling drift, decision distribution,
   circuit breaker, journal cross-check, non-idle entries) — not independently
@@ -458,6 +464,11 @@ Event-specific fields, present only on the matching `event` value:
 | `cancelled` | `duration_seconds` (float) — covers the one outcome `RunOutcome` cannot itself represent, since a cancelled run's own `asyncio.CancelledError` never resolves into one |
 | `intervention` | `action` (string — `"retry"`\|`"nudge"`\|`"compact"`\|`"pause_intake"`\|`"escalate_to_brain"`, the exact `ansina.opencode.interventions.OpencodeAction` values), `outcome` (string — `"applied"`\|`"declined"`\|`"unsupported"`\|`"error"`, the exact `ansina.heart.journal.OpencodeInterventionStatus` values), `detail` (string, short and code-generated — never model-authored text) |
 | `day_close` | `day` (string, the local `YYYY-MM-DD` in `[opencode] timezone`), `outcome` (string — `"compacted"`\|`"closed"`, the `opencode_sessions.status` the session ended in), `detail` (string, code-generated failure reason, empty when compacted), `handoff_run_id` (string \| null — the handoff run, whose own lines are in this family; null when its submission was refused), `compact_seconds` (float \| null — null when compaction was never attempted) |
+
+**Where `run_event` shapes come from**: the lines are the OpenCode server's own events
+(`session.*` types over its SSE stream), recorded with `raw_type` and classified by one
+lookup table. The older CLI `--format json` shapes remain in that table from real
+captures, but no runner produces them, so a consumer will not see them in this family.
 
 The Heart's bounded interventions on the OpenCode executor (issue #79,
 `ansina.heart.tick.opencode_intervention_handler.OpencodeInterventionHandler`,

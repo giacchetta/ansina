@@ -623,7 +623,7 @@ inherit_env_names = []
 secret_env_names = []
 
 # Bounds every real call out to the `opencode` binary this section's own
-# preflight makes (--version, debug config) -- never touches the network
+# preflight makes (`opencode --version`) -- never touches the network
 # itself.
 preflight_timeout_seconds = 30.0
 
