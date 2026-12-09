@@ -741,6 +741,20 @@ timezone = ""
 # type = "local"
 # command = ["some-mcp", "--stdio"]
 # environment = { SOME_TOKEN = "{env:SOME_TOKEN}" }
+#
+# GitHub's own MCP server, run locally over stdio (github.com/github/github-mcp-server;
+# check its README for the current flags). It reads its token from
+# GITHUB_PERSONAL_ACCESS_TOKEN, which the template fills from GITHUB_TOKEN in the
+# service's `.env`. Use an absolute `command` path (a LaunchDaemon's PATH is the one
+# fixed at install time), `--read-only` and only the toolsets the agent needs, and a
+# fine-grained token limited to the repos OpenCode works on with read-only
+# permissions. Tools appear as github_<tool> (e.g. github_get_file_contents).
+# `make opencode-github-mcp-smoke` verifies this end to end. See docs/opencode.md.
+#
+# [opencode.mcp.github]
+# type = "local"
+# command = ["/path/to/github-mcp-server", "stdio", "--read-only", "--toolsets", "repos,issues,pull_requests"]
+# environment = { GITHUB_PERSONAL_ACCESS_TOKEN = "{env:GITHUB_TOKEN}" }
 
 [opencode.agenda]
 # The operator's work window and prompt templates for the daily autonomy loop (M12).

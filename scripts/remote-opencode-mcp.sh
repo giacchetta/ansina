@@ -10,6 +10,8 @@
 # `git worktree` in /tmp, runs the smoke from it (taking the host's `ansina.toml` and
 # `.env` from the main checkout, read-only), and removes the worktree afterwards.
 # The smoke itself uses scratch ports/DB/workspace and forces Heart/Brain/dev off.
+# `ANSINA_MCP_SMOKE_SCRIPT` picks which smoke runs (default the fake-server one;
+# `make remote-opencode-github-mcp` sets the real GitHub one, issue #109).
 set -euo pipefail
 
 SUBCOMMAND="${1:-run}"
@@ -17,6 +19,7 @@ SUBCOMMAND="${1:-run}"
 
 REMOTE_SCRATCH="/tmp/ansina-opencode-mcp-remote"
 REMOTE_WORKTREE="${ANSINA_REMOTE_MCP_WORKTREE:-/tmp/ansina-opencode-mcp-worktree}"
+SMOKE_SCRIPT="${ANSINA_MCP_SMOKE_SCRIPT:-opencode-mcp-smoke.sh}"
 POLL_INTERVAL_SECONDS=5
 
 ANSINA_REMOTE_SHELL="${ANSINA_REMOTE_SHELL:-zsh}"
@@ -99,7 +102,7 @@ cmd_run() {
     launch_cmd+=" && tmux new-session -d -s $(squote "$ANSINA_REMOTE_SESSION")"
     # tmux's trailing argument is itself a shell-command string handed to a shell:
     # the one place a hand-placed quote pair belongs (see remote-opencode.sh).
-    launch_cmd+=" '$REMOTE_WORKTREE/scripts/remote-opencode-mcp-run.sh $ANSINA_REMOTE_PATH'"
+    launch_cmd+=" '$REMOTE_WORKTREE/scripts/remote-opencode-mcp-run.sh $ANSINA_REMOTE_PATH $SMOKE_SCRIPT'"
     remote_sh "$launch_cmd"
 
     echo "Waiting for the run to finish (timeout ${ANSINA_REMOTE_TIMEOUT}s) ..." >&2

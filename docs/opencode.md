@@ -139,6 +139,27 @@ allow for an executor with real `bash`/`edit` reach.
   takes an Ansina restart (config and environment are snapshotted when the server
   is built). Check what OpenCode actually loaded with `GET /api/mcp` on the
   supervised server (status `connected` / `needs_auth` / `failed`).
+  **Example: GitHub's MCP server** (`github-mcp-server`, run locally over stdio;
+  confirm flags and tool names against its own README, they change). Put
+  `GITHUB_TOKEN=...` in `.env` and configure:
+
+  ```toml
+  [opencode.mcp.github]
+  type = "local"
+  command = ["/path/to/github-mcp-server", "stdio", "--read-only", "--toolsets", "repos,issues,pull_requests"]
+  environment = { GITHUB_PERSONAL_ACCESS_TOKEN = "{env:GITHUB_TOKEN}" }
+  ```
+
+  The server reads its token from `GITHUB_PERSONAL_ACCESS_TOKEN`; the template fills it
+  from the `.env` name, so the TOML never holds the value. Give `command` an absolute
+  path (a LaunchDaemon's `PATH` is the one fixed at install time). `--read-only` and a
+  narrow `--toolsets` keep the model's menu small; they are not the security boundary,
+  **the token is**: because a configured server's tools run without a per-call gate,
+  use a fine-grained token granted only the repos OpenCode works on, with read-only
+  permissions (grant write only when you want the agent to write). A token that can
+  reach more than that hands every repo it reaches to an autonomous agent. Tools are
+  named `github_<tool>` (`github_get_file_contents`, ...). Ansina knows nothing about
+  GitHub; this is configuration only.
 - **A deny-by-default permission block** (`[opencode.permission]`) — `"*": "deny"` is
   always the floor; `edit`/`bash` are Ansina's own typed modes (`workspace`/
   `allowlist`/`denylist`), translated into OpenCode's native glob-map shape by
@@ -267,6 +288,21 @@ the right header on `tools/call`, that the stdio server got its secret and no
 SQLite. The model and key come from the same `ansina.toml`/`.env` the service uses;
 the remote form runs from a throwaway `git worktree` so a daemon already running from
 the host's checkout is never disturbed.
+
+`make opencode-github-mcp-smoke` (or `make remote-opencode-github-mcp`, same worktree
+driver) does the same for the real GitHub MCP server: it adds no table, it tests the
+host's own `[opencode.mcp.github]` with the token from `.env`. Besides the token, the
+env file sets `ANSINA_SMOKE_GITHUB_ALLOWED_REPOS` (comma-separated `owner/name`, every
+repo the token is meant to reach) and `ANSINA_SMOKE_GITHUB_DENIED_REPO` (one **private**
+`owner/name` the token is not granted; a public repo is readable by any token, so it
+would prove nothing and is refused). Before anything boots it refuses a token that can
+list any repo outside the allowed list. It then checks that `GET /api/mcp` on the
+supervised server shows `github` as `connected`; that a real run calls the read-only
+`get_file_contents` on an allowed repo, succeeds, counts the tool call, has zero
+permission denials, and that an entry name GitHub itself lists for that repo reached
+its telemetry; that the token appears in no telemetry file, daemon log or SQLite file;
+and, over the configured server's own stdio, that the token reads the allowed repo
+(control) and cannot read the denied one.
 
 Every classified event is recorded (`RunEvent.type`/`raw_type`/`payload` — `payload`
 truncated to `[opencode] max_event_bytes` and redacted). `RunEventType` has only the
