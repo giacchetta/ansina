@@ -135,6 +135,21 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _redact_values(value: object) -> object:
+    """`value` with `redact()` applied to every string in it, *before* it is
+    serialized. Redacting the serialized line instead lets a pattern's value span
+    (`token=<value>`) swallow the backslash that escapes the next quote, leaving a
+    line that is no longer valid JSON.
+    """
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: _redact_values(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_redact_values(item) for item in value]
+    return value
+
+
 def _extract_known_fields(payload: str) -> dict[str, Any]:
     """Best-effort: if `payload` parses as a JSON object, returns whichever of
     `_KNOWN_EVENT_FIELDS` it carries. Returns `{}` on anything else (not valid
@@ -362,7 +377,9 @@ class OpencodeTelemetryWriter:
                 "event": event,
                 **fields,
             }
-            serialized = redact(json.dumps(line, separators=(",", ":"), default=str))
+            serialized = json.dumps(
+                _redact_values(line), separators=(",", ":"), default=str
+            )
             if len(serialized.encode("utf-8")) > self._max_line_bytes:
                 serialized = json.dumps(
                     {

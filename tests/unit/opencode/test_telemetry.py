@@ -15,6 +15,7 @@ from ansina.opencode.events import (
 from ansina.opencode.interventions import OpencodeAction
 from ansina.opencode.telemetry import (
     OpencodeTelemetryWriter,
+    _redact_values,
     build_opencode_telemetry_writer,
 )
 from ansina.telemetry.rotation import SpooledRotatingWriter
@@ -342,6 +343,37 @@ def test_a_registered_secret_in_an_event_payload_is_masked(tmp_path: Path) -> No
         assert "sk-another-secret-value" not in raw_line
     finally:
         clear_secrets()
+
+
+def test_a_token_query_parameter_in_a_payload_is_masked_and_the_line_stays_valid_json(
+    tmp_path: Path,
+) -> None:
+    """A tool result carrying `...?token=<value>` (a raw download URL) is masked,
+    and masking must not eat the backslash that escapes the quote after it: the
+    written line has to stay one valid JSON object."""
+    writer = _make_writer(tmp_path)
+    event = RunEvent(
+        type=RunEventType.OTHER,
+        raw_type="x",
+        payload='{"url": "https://example.test/f?token=abc123", "after": 1}',
+        sequence=0,
+    )
+
+    writer.record_event("run-1", None, event)
+
+    raw_line = (tmp_path / "opencode.jsonl").read_text().splitlines()[0]
+    assert "abc123" not in raw_line
+    [line] = _read_lines(tmp_path)
+    assert json.loads(str(line["payload"])) == {
+        "url": "https://example.test/f?token=***",
+        "after": 1,
+    }
+
+
+def test_redact_values_masks_strings_nested_in_lists_and_leaves_other_types() -> None:
+    redacted = _redact_values({"a": ["x?token=abc", ("y", 3)], "b": None, "c": 1.5})
+
+    assert redacted == {"a": ["x?token=***", ["y", 3]], "b": None, "c": 1.5}
 
 
 def test_an_oversized_line_falls_back_to_the_minimal_envelope(tmp_path: Path) -> None:

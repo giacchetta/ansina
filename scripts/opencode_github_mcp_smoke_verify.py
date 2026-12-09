@@ -394,11 +394,17 @@ def _run(settings: Settings) -> int:
     run = _poll(base_url, run_id)
     _check_run(run)
     spool = settings.telemetry.spool_dir
-    lines = [
-        json.loads(line)
-        for line in _spool_text(spool).splitlines()
-        if line.startswith("{")
+    raw_lines = [
+        line for line in _spool_text(spool).splitlines() if line.startswith("{")
     ]
+    lines: list[dict[str, object]] = []
+    malformed = 0
+    for raw_line in raw_lines:
+        try:
+            lines.append(json.loads(raw_line))
+        except json.JSONDecodeError:
+            malformed += 1
+    _check(malformed == 0, f"every telemetry line is valid JSON ({malformed} not)")
     run_telemetry = json.dumps([line for line in lines if line.get("run_id") == run_id])
     _check(
         any(json.dumps(name)[1:-1] in run_telemetry for name in names),
