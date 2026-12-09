@@ -293,16 +293,16 @@ the host's checkout is never disturbed.
 driver) does the same for the real GitHub MCP server: it adds no table, it tests the
 host's own `[opencode.mcp.github]` with the token from `.env`. Besides the token, the
 env file sets `ANSINA_SMOKE_GITHUB_ALLOWED_REPOS` (comma-separated `owner/name`, every
-repo the token is meant to reach) and `ANSINA_SMOKE_GITHUB_DENIED_REPO` (one **private**
-`owner/name` the token is not granted; a public repo is readable by any token, so it
-would prove nothing and is refused). Before anything boots it refuses a token that can
+repo the token is meant to reach) and `ANSINA_SMOKE_GITHUB_DENIED_REPOS` (comma-separated
+**private** `owner/name` the token is not granted; a public repo is readable by any
+token, so it would prove nothing and is refused). Before anything boots it refuses a token that can
 list any repo outside the allowed list. It then checks that `GET /api/mcp` on the
 supervised server shows `github` as `connected`; that a real run calls the read-only
 `get_file_contents` on an allowed repo, succeeds, counts the tool call, has zero
 permission denials, and that an entry name GitHub itself lists for that repo reached
 its telemetry; that the token appears in no telemetry file, daemon log or SQLite file;
 and, over the configured server's own stdio, that the token reads the allowed repo
-(control) and cannot read the denied one.
+(control) and cannot read the denied ones.
 
 Every classified event is recorded (`RunEvent.type`/`raw_type`/`payload` — `payload`
 truncated to `[opencode] max_event_bytes` and redacted). `RunEventType` has only the

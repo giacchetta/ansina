@@ -12,7 +12,7 @@ environment the daemon is booted with:
 - the token is not in the TOML text;
 - the token can see **only** the repos in `ANSINA_SMOKE_GITHUB_ALLOWED_REPOS` (the
   repos OpenCode works on); a broader token is refused, naming nothing but a count;
-- the denied repo (`ANSINA_SMOKE_GITHUB_DENIED_REPO`) is private: a public repo is
+- every denied repo (`ANSINA_SMOKE_GITHUB_DENIED_REPOS`) is private: a public repo is
   readable by every token, so it would prove nothing.
 
 `run` (against the booted daemon)
@@ -141,26 +141,27 @@ def _preflight(settings: Settings) -> None:
     if config_file.is_file() and token in config_file.read_text(encoding="utf-8"):
         raise SetupError("the token value is in the TOML; it belongs in .env only")
     allowed = {repo.lower() for repo in _repos("ANSINA_SMOKE_GITHUB_ALLOWED_REPOS")}
-    denied = os.environ.get("ANSINA_SMOKE_GITHUB_DENIED_REPO", "").strip().lower()
+    denied = [repo.lower() for repo in _repos("ANSINA_SMOKE_GITHUB_DENIED_REPOS")]
     if not allowed or not denied:
         raise SetupError(
-            "set ANSINA_SMOKE_GITHUB_ALLOWED_REPOS (comma-separated owner/name) and "
-            "ANSINA_SMOKE_GITHUB_DENIED_REPO (one private owner/name the token is "
-            "not granted) in the env file"
+            "set ANSINA_SMOKE_GITHUB_ALLOWED_REPOS and "
+            "ANSINA_SMOKE_GITHUB_DENIED_REPOS (comma-separated owner/name; the "
+            "denied ones private and not granted to the token) in the env file"
         )
-    if denied in allowed:
-        raise SetupError("the denied repo is also in the allowed list")
+    if allowed & set(denied):
+        raise SetupError("a denied repo is also in the allowed list")
     problem = _token_scope_problem(token, allowed)
     if problem:
         raise SetupError(problem)
-    anonymous = httpx.get(
-        f"{_GITHUB_API}/repos/{denied}", headers=_github_headers(), timeout=30.0
-    )
-    if anonymous.status_code == 200:
-        raise SetupError(
-            "the denied repo is public, so every token can read it; pick a private "
-            "repo outside the token's grant"
+    for repo in denied:
+        anonymous = httpx.get(
+            f"{_GITHUB_API}/repos/{repo}", headers=_github_headers(), timeout=30.0
         )
+        if anonymous.status_code == 200:
+            raise SetupError(
+                "a denied repo is public, so every token can read it; use private "
+                "repos outside the token's grant"
+            )
     print("preflight: PASS (token scope, denied repo, config)", file=sys.stderr)
 
 
@@ -364,15 +365,15 @@ def _call_over_stdio(
 
 def _check_negative(server: OpencodeMcpServerSettings, scratch: Path) -> None:
     allowed = _repos("ANSINA_SMOKE_GITHUB_ALLOWED_REPOS")[0]
-    denied = os.environ["ANSINA_SMOKE_GITHUB_DENIED_REPO"].strip()
     _check(
         _call_over_stdio(server, scratch, allowed),
         "over the MCP server's stdio the token reads the allowed repo (control)",
     )
-    _check(
-        not _call_over_stdio(server, scratch, denied),
-        "over the MCP server's stdio the token cannot read the denied repo",
-    )
+    for index, denied in enumerate(_repos("ANSINA_SMOKE_GITHUB_DENIED_REPOS"), 1):
+        _check(
+            not _call_over_stdio(server, scratch, denied),
+            f"over the MCP server's stdio the token cannot read denied repo #{index}",
+        )
 
 
 def _run(settings: Settings) -> int:

@@ -15,9 +15,9 @@
 #
 #   ANSINA_SMOKE_GITHUB_ALLOWED_REPOS  comma-separated owner/name: every repo the
 #                                      token is meant to reach (the first one is read)
-#   ANSINA_SMOKE_GITHUB_DENIED_REPO    one PRIVATE owner/name the token is not
-#                                      granted (a public repo is readable by any
-#                                      token, so it would prove nothing)
+#   ANSINA_SMOKE_GITHUB_DENIED_REPOS   comma-separated PRIVATE owner/name the token
+#                                      is not granted (a public repo is readable by
+#                                      any token, so it would prove nothing)
 #
 # Before anything boots, the verifier's `preflight` refuses a token that can reach any
 # repo outside the allowed list. Heart, Brain, dev mode and the S3 upload are forced
