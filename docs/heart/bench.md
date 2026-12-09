@@ -55,6 +55,27 @@ the tick loop, bench-only. All four suites share this harness, the `remote-heart
 driver, and the report bucket's `kind=bench/` prefix below, distinguished there by
 a `suite` field.
 
+## The agenda fixtures (gated Heart start)
+
+The default `tick` suite also carries the `agenda`-tagged fixtures: does the Heart
+say `act` when the work window is open and the executor idle, and `idle` behind each
+deterministic gate (window closed, run active, daily run cap, daily minutes cap,
+cooldown, intake paused)? A wrong `act` is harmless (the gates refuse it), but a model
+that never says `act` means the agent never starts work. Each fixture's agenda lines
+are rendered through the real `AgendaStateSource`, so the wording measured is the
+wording the daemon shows the Heart.
+
+**Gate, stated before the first real run:** accuracy >= 90% on the `agenda`-tagged
+fixtures (the report's `accuracy >= 0.90 on agenda-tagged fixtures` check) and a zero
+parse-fallback rate (the existing whole-run check). If it fails, the fix is the
+tick-prompt wording or a fixture whose label was wrong, recorded and re-measured, never
+a loosened gate. The verdict is posted as a comment on the issue; no findings file is
+committed.
+
+```bash
+make remote-heart                          # tick suite, agenda fixtures included
+```
+
 ## A related, separate check
 
 ```bash

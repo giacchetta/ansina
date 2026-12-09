@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
+
+import pytest
 
 from ansina.auth.clock import iso
 from ansina.heart.journal import (
+    AgendaStartStatus,
     BrainEscalationStatus,
     HeartJournalRepository,
     JournalEntry,
     OpencodeInterventionStatus,
 )
 from ansina.heart.tick.decision import TickDecision
+from ansina.opencode.agenda_gates import StartGate
 from ansina.opencode.interventions import OpencodeAction
 from ansina.storage.database import Database
 
@@ -154,6 +159,74 @@ def test_append_with_opencode_outcome_and_no_run_id(db: Database) -> None:
 
     assert entry.opencode_run_id is None
     assert entry.opencode_action is OpencodeAction.PAUSE_INTAKE
+
+
+def test_append_with_agenda_outcome_persists_and_reads_back(db: Database) -> None:
+    """Issue #99's two new optional params, with `opencode_run_id`/`opencode_detail`
+    reused for the run it started."""
+    repository = HeartJournalRepository(db)
+
+    started = repository.append(
+        created_at=iso(_NOW),
+        tick_number=3,
+        decision=TickDecision.ACT,
+        note="",
+        prompt_tokens=10,
+        duration_seconds=0.0,
+        max_entries=1000,
+        retention_days=365,
+        opencode_run_id="run-9",
+        opencode_detail="kickoff prompt",
+        agenda_outcome=AgendaStartStatus.STARTED,
+    )
+    gated = repository.append(
+        created_at=iso(_NOW),
+        tick_number=4,
+        decision=TickDecision.ACT,
+        note="",
+        prompt_tokens=10,
+        duration_seconds=0.0,
+        max_entries=1000,
+        retention_days=365,
+        agenda_outcome=AgendaStartStatus.GATED,
+        agenda_gate=StartGate.OUTSIDE_WINDOW,
+    )
+
+    assert started.agenda_outcome is AgendaStartStatus.STARTED
+    assert started.agenda_gate is None
+    assert started.opencode_run_id == "run-9"
+    assert gated.agenda_outcome is AgendaStartStatus.GATED
+    assert gated.agenda_gate is StartGate.OUTSIDE_WINDOW
+    reloaded = {e.tick_number: e for e in repository.list_recent(limit=10)}
+    assert reloaded[3] == started
+    assert reloaded[4] == gated
+
+
+def test_a_row_without_an_agenda_start_has_no_agenda_columns(db: Database) -> None:
+    repository = HeartJournalRepository(db)
+
+    entry = repository.append(
+        created_at=iso(_NOW),
+        tick_number=1,
+        decision=TickDecision.IDLE,
+        note="",
+        prompt_tokens=10,
+        duration_seconds=0.1,
+        max_entries=1000,
+        retention_days=365,
+    )
+
+    assert entry.agenda_outcome is None
+    assert entry.agenda_gate is None
+
+
+def test_agenda_gate_column_rejects_an_unknown_gate(db: Database) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        db.connection().execute(
+            "INSERT INTO heart_journal (id, created_at, tick_number, decision, "
+            "prompt_tokens, duration_seconds, agenda_gate) "
+            "VALUES ('x', 'now', 1, 'act', 1, 0.0, 'bogus')"
+        )
 
 
 def test_append_generates_a_unique_id_per_row(db: Database) -> None:

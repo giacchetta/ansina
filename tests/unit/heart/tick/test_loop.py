@@ -17,6 +17,7 @@ from ansina.brain.events import BrainErrorClass, BrainErrorEvent
 from ansina.config import load_settings
 from ansina.heart.journal import BrainEscalationStatus, HeartJournalRepository
 from ansina.heart.runtime import BaseHeartRuntime
+from ansina.heart.tick.agenda_start_handler import AgendaStartHandler
 from ansina.heart.tick.decision import TickDecision
 from ansina.heart.tick.fault_injection import FaultInjector, FaultKind, FaultWindow
 from ansina.heart.tick.journal_handler import JournalDecisionHandler
@@ -30,13 +31,16 @@ from ansina.heart.tick.loop import (
 )
 from ansina.heart.tick.opencode_intervention_handler import OpencodeInterventionHandler
 from ansina.heart.tick.snapshot import TickPrompt
+from ansina.heart.tick.sources.agenda_state import AgendaStateSource
 from ansina.heart.tick.sources.daemon_state import DaemonStateSource
 from ansina.heart.tick.sources.opencode_state import (
     OpencodeStateSource,
     RunningRunState,
 )
 from ansina.heart.tick.sources.recent_journal import RecentJournalSource
-from ansina.opencode.repository import OpencodeRun
+from ansina.opencode.agenda_gates import StartGate
+from ansina.opencode.events import RunRequest
+from ansina.opencode.repository import OpencodeRun, OpencodeRunOrigin
 from ansina.storage.database import Database
 
 
@@ -729,6 +733,15 @@ class _FakeOpencodeProbe:
     ) -> None:
         pass
 
+    async def submit(
+        self,
+        request: RunRequest,
+        *,
+        use_daily_session: bool,
+        origin: OpencodeRunOrigin,
+    ) -> OpencodeRun:
+        raise AssertionError("no test in this module starts a run through the fake")
+
 
 def test_build_tick_loop_registers_no_opencode_source_when_hands_are_off(
     clean_env: None, tmp_cwd: Path, db: Database
@@ -1065,6 +1078,199 @@ def test_build_tick_loop_composes_journal_then_opencode_then_fault_injector(
     assert isinstance(loop._handler, CompositeDecisionHandler)
     types = [type(handler) for handler in loop._handler._handlers]
     assert types == [JournalDecisionHandler, OpencodeInterventionHandler, FaultInjector]
+
+
+# --- build_tick_loop: agenda_start gating (issue #99) --------------------------------
+
+
+def _enable_agenda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`[opencode.agenda] enabled = true` with the three prompts it then requires."""
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENDA__ENABLED", "true")
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENDA__KICKOFF_PROMPT", "kick off")
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENDA__CONTINUE_PROMPT", "continue")
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENDA__HANDOFF_PROMPT", "hand off")
+
+
+def _handler_types(loop: TickLoop) -> list[type]:
+    if isinstance(loop._handler, CompositeDecisionHandler):
+        return [type(handler) for handler in loop._handler._handlers]
+    return [type(loop._handler)]
+
+
+def test_agenda_start_flag_off_leaves_the_handler_graph_and_sources_unchanged(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, db: Database
+) -> None:
+    """The verified no-op: with `agenda_start = false` (the default) the composed
+    handler tuple and the registered sources are exactly what they were before this
+    issue, even with the agenda fully enabled and every other handler flag on.
+    """
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_INTERVENTIONS", "true")
+    monkeypatch.setenv("ANSINA_HEART__TICK__ESCALATE_TO_BRAIN", "true")
+    baseline = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=_FakeOpencodeProbe(),
+    )
+    _enable_agenda(monkeypatch)
+
+    loop = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=_FakeOpencodeProbe(),
+    )
+
+    assert _handler_types(loop) == _handler_types(baseline)
+    assert AgendaStartHandler not in _handler_types(loop)
+    assert [type(source) for source in loop._sources] == [
+        type(source) for source in baseline._sources
+    ]
+    assert not any(isinstance(source, AgendaStateSource) for source in loop._sources)
+
+
+def test_agenda_start_flag_off_alone_is_still_the_bare_journal_handler(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, db: Database
+) -> None:
+    _enable_agenda(monkeypatch)
+
+    loop = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=_FakeOpencodeProbe(),
+    )
+
+    assert isinstance(loop._handler, JournalDecisionHandler)
+    assert not isinstance(loop._handler, CompositeDecisionHandler)
+
+
+def test_agenda_start_without_the_agenda_enabled_is_a_noop(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, db: Database
+) -> None:
+    monkeypatch.setenv("ANSINA_HEART__TICK__AGENDA_START", "true")
+
+    loop = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=_FakeOpencodeProbe(),
+    )
+
+    assert isinstance(loop._handler, JournalDecisionHandler)
+    assert not isinstance(loop._handler, CompositeDecisionHandler)
+    assert not any(isinstance(source, AgendaStateSource) for source in loop._sources)
+
+
+def test_agenda_start_without_an_executor_is_a_noop(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, db: Database
+) -> None:
+    monkeypatch.setenv("ANSINA_HEART__TICK__AGENDA_START", "true")
+    _enable_agenda(monkeypatch)
+
+    loop = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=None,
+    )
+
+    assert isinstance(loop._handler, JournalDecisionHandler)
+    assert not isinstance(loop._handler, CompositeDecisionHandler)
+    assert not any(isinstance(source, AgendaStateSource) for source in loop._sources)
+
+
+def test_agenda_start_composes_the_handler_and_registers_the_source(
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    db: Database,
+    tmp_path: Path,
+) -> None:
+    """Journal first, then the intervention handler, then the agenda start, with
+    `FaultInjector` still last — a retry queued this tick already trips `run_active`.
+    """
+    schedule_path = tmp_path / "schedule.json"
+    _write_schedule(
+        schedule_path,
+        [
+            {
+                "id": "w1",
+                "fault": "tick_failure",
+                "at_tick": 1,
+                "duration_ticks": 1,
+                "expected_decision": "idle",
+            }
+        ],
+    )
+    monkeypatch.setenv("ANSINA_HEART__TICK__AGENDA_START", "true")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_INTERVENTIONS", "true")
+    monkeypatch.setenv("ANSINA_HEART__TICK__FAULT_INJECTION__ENABLED", "true")
+    monkeypatch.setenv(
+        "ANSINA_HEART__TICK__FAULT_INJECTION__SCHEDULE_PATH", str(schedule_path)
+    )
+    _enable_agenda(monkeypatch)
+
+    loop = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=_FakeOpencodeProbe(),
+    )
+
+    assert _handler_types(loop) == [
+        JournalDecisionHandler,
+        OpencodeInterventionHandler,
+        AgendaStartHandler,
+        FaultInjector,
+    ]
+    assert any(isinstance(source, AgendaStateSource) for source in loop._sources)
+
+
+def test_agenda_start_reads_the_executors_live_intake_flag(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, db: Database
+) -> None:
+    """The gates' intake check is the executor's own flag, read live, not a snapshot
+    taken at build.
+    """
+    monkeypatch.setenv("ANSINA_HEART__TICK__AGENDA_START", "true")
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENDA__WORK_START", "00:00")
+    monkeypatch.setenv("ANSINA_OPENCODE__AGENDA__WORK_END", "23:59")
+    monkeypatch.setenv(
+        "ANSINA_OPENCODE__AGENDA__WORK_DAYS",
+        '["mon","tue","wed","thu","fri","sat","sun"]',
+    )
+    _enable_agenda(monkeypatch)
+    opencode = _FakeOpencodeProbe()
+    loop = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=opencode,
+    )
+    assert isinstance(loop._handler, CompositeDecisionHandler)
+    handler = loop._handler._handlers[1]
+    assert isinstance(handler, AgendaStartHandler)
+    open_facts = handler._gates.facts()
+
+    opencode.intake_paused = True
+
+    assert open_facts.gate is None
+    assert handler._gates.facts().gate is StartGate.INTAKE_PAUSED
 
 
 def test_build_tick_loop_binds_the_intervention_policy_to_the_loop(

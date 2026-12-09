@@ -338,12 +338,18 @@ async def test_a_failing_sample_is_logged_and_the_loop_continues(
     )
 
     await sampler.start()
-    await asyncio.sleep(0.09)
+    # Wait for the condition, not a fixed time: a loaded runner can be slow to get to
+    # the second (healthy) sample, and a fixed sleep made this test flaky on CI.
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not (
+        writer.active_path.exists() and writer.active_path.read_text().splitlines()
+    ):
+        assert asyncio.get_running_loop().time() < deadline, "no healthy sample landed"
+        await asyncio.sleep(0.01)
     await sampler.stop()
 
     assert any(line["level"] == "ERROR" for line in captured_logs())
-    assert writer.active_path.exists()
-    assert len(writer.active_path.read_text().splitlines()) >= 1
+    assert calls["count"] >= 2
 
 
 def test_build_telemetry_sampler_wires_settings_into_the_writer_and_sampler(

@@ -43,6 +43,12 @@ fixture's own `note` field for the full labelling rationale. Mirrors
 the gap with no further code change — now closed the same way issue #14's own gap
 was.
 
+Issue #100 adds the `agenda`-tagged tick fixtures to the same tick file. Such a line
+carries `agenda_facts` (an `AgendaFacts`) instead of hand-written agenda text; the
+loader renders it through the real `AgendaStateSource`, so the vocabulary the Heart is
+benched on is the vocabulary the daemon shows it. A line may also keep literal
+`items` (the nominal daemon-state context a live tick contains alongside).
+
 All four loaders read via `importlib.resources`, not `Path(__file__)` — the same
 pattern `auth/password_policy.py`'s `_common_passwords()` uses to load `auth/data/
 common_passwords.txt`, so this resolves correctly from an installed wheel, not just a
@@ -65,7 +71,9 @@ from ansina.heart.curation import CurationEvent
 from ansina.heart.extraction import FailureCause, InterventionCandidateRun
 from ansina.heart.tick.decision import TickDecision
 from ansina.heart.tick.snapshot import SnapshotItem
+from ansina.heart.tick.sources.agenda_state import AgendaStateSource
 from ansina.heart.triage import TriageClass
+from ansina.opencode.agenda_gates import AgendaFacts, StartGate
 from ansina.opencode.interventions import OpencodeAction
 
 _DEFAULT_RESOURCE = ("ansina.heart.eval", "data/tick_fixtures.jsonl")
@@ -171,6 +179,38 @@ def _validate_fixture_set[LabelT: StrEnum](
         )
 
 
+class _FixedAgendaFacts:
+    """An `AgendaFactsProbe` over one fixed `AgendaFacts`, so a fixture's facts go
+    through the real `AgendaStateSource` rather than a hand-copied rendering.
+    """
+
+    def __init__(self, facts: AgendaFacts) -> None:
+        self._facts = facts
+
+    def facts(self) -> AgendaFacts:
+        return self._facts
+
+
+def _render_agenda_items(
+    facts_raw: Mapping[str, Any], *, line_number: int, source: str
+) -> tuple[SnapshotItem, ...]:
+    """Issue #100: the `AgendaStateSource` items for a fixture's `agenda_facts`
+    object (the `AgendaFacts` field names; `gate` is a `StartGate` value or null).
+    """
+    try:
+        facts = AgendaFacts(**{**facts_raw, "gate": _parse_gate(facts_raw["gate"])})
+    except (TypeError, KeyError, ValueError) as exc:
+        raise FixtureError(
+            f"{source}:{line_number}: invalid agenda_facts ({exc})",
+            details={"source": source, "line": line_number},
+        ) from exc
+    return AgendaStateSource(_FixedAgendaFacts(facts)).collect()
+
+
+def _parse_gate(raw: str | None) -> StartGate | None:
+    return None if raw is None else StartGate(raw)
+
+
 def _parse_tick_line(line: str, *, line_number: int, source: str) -> TickFixture:
     try:
         raw = json.loads(line)
@@ -180,10 +220,14 @@ def _parse_tick_line(line: str, *, line_number: int, source: str) -> TickFixture
             details={"source": source, "line": line_number},
         ) from exc
 
+    # `items` may be omitted only when `agenda_facts` supplies the items (issue #100).
+    agenda_facts_raw = raw.get("agenda_facts")
     try:
         fixture_id = raw["id"]
         expect_raw = raw["expect"]
-        items_raw = raw["items"]
+        items_raw = (
+            raw.get("items", []) if agenda_facts_raw is not None else raw["items"]
+        )
     except KeyError as exc:
         raise FixtureError(
             f"{source}:{line_number}: missing required key {exc}",
@@ -198,18 +242,32 @@ def _parse_tick_line(line: str, *, line_number: int, source: str) -> TickFixture
             details={"source": source, "line": line_number, "expect": expect_raw},
         ) from exc
 
-    if not items_raw:
-        raise FixtureError(
-            f"{source}:{line_number}: fixture {fixture_id!r} has no items",
-            details={"source": source, "line": line_number, "id": fixture_id},
-        )
-
     items = tuple(
         SnapshotItem(
             source=item["source"], text=item["text"], priority=item.get("priority", 0)
         )
         for item in items_raw
     )
+    if agenda_facts_raw is not None:
+        # Highest priority first, stable: the order `collect_items` gives a live tick.
+        items = tuple(
+            sorted(
+                (
+                    *items,
+                    *_render_agenda_items(
+                        agenda_facts_raw, line_number=line_number, source=source
+                    ),
+                ),
+                key=lambda item: item.priority,
+                reverse=True,
+            )
+        )
+
+    if not items:
+        raise FixtureError(
+            f"{source}:{line_number}: fixture {fixture_id!r} has no items",
+            details={"source": source, "line": line_number, "id": fixture_id},
+        )
 
     return TickFixture(
         id=fixture_id,

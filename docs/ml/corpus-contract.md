@@ -1,4 +1,4 @@
-# Heart corpus contract — `schema_version: 5`
+# Heart corpus contract — `schema_version: 6`
 
 Issue [#63](https://github.com/giacchetta/ansina/issues/63), bumped to
 `schema_version: 2` by issue
@@ -11,16 +11,22 @@ by issue [#76](https://github.com/giacchetta/ansina/issues/76) (a new
 `kind=opencode/` family — see "Opencode run event" below), and to
 `schema_version: 5` by issue
 [#79](https://github.com/giacchetta/ansina/issues/79) (populating that family's
-own already-reserved `"intervention"` event — see "Opencode run event" below).
+own already-reserved `"intervention"` event — see "Opencode run event" below), and
+to `schema_version: 6` by issue
+[#101](https://github.com/giacchetta/ansina/issues/101) (`origin`, the session a run
+executes in, and the `"day_close"` event — see "Opencode run event" below). Issue
+[#102](https://github.com/giacchetta/ansina/issues/102) closes the same milestone's
+documentation without changing a shape: it states where `run_event` lines come from and
+what the soak `journal.json` carries.
 This document is the single source of truth for the shape of every artifact
 Ansina writes to its S3-compatible report bucket (`[telemetry.s3]`, issue #59).
-The machine-readable mirror of this exact document is `corpus-schema-v5.json` in
-this same directory, published byte-for-byte to `_contract/corpus-schema-v5.json`
+The machine-readable mirror of this exact document is `corpus-schema-v6.json` in
+this same directory, published byte-for-byte to `_contract/corpus-schema-v6.json`
 in the bucket (see "Self-discovery" below) — the two are reviewed together in the
 same PR whenever either changes, so there is never a second, independently-
 maintained copy to drift out of sync.
 `corpus-schema-v1.json`/`corpus-schema-v2.json`/`corpus-schema-v3.json`/
-`corpus-schema-v4.json` stay committed, unmodified, per the stability promise
+`corpus-schema-v4.json`/`corpus-schema-v5.json` stay committed, unmodified, per the stability promise
 below — none of them is what this module re-uploads by default any longer.
 
 ## Lifecycle: Ansina is a producer, nothing more
@@ -65,7 +71,7 @@ Every version of this contract that has ever shipped is published, unmodified, t
 as part of every `make heart-bench-publish` run — see that module's own docstring).
 A reader needs no access to this repository's source to learn the current schema:
 list `_contract/`, read the highest `<N>`, done. The *currently committed* `<N>` is
-whatever `corpus-schema-v<N>.json` is named in this directory — `v5` as of this
+whatever `corpus-schema-v<N>.json` is named in this directory — `v6` as of this
 writing.
 
 ## Bucket key layout
@@ -330,8 +336,11 @@ measurement-rig artifacts, not production traffic.
   line shape as "mirrored log line" (family 4) — see that section rather than a
   duplicate description here.
 - **`journal.json`** — the verbatim response body of `GET /heart/journal?limit=500`
-  at the end of the run (`JournalPage`, see family 2's own route below — this *is*
-  that same shape, just one captured page of it).
+  at the end of the run (`JournalPage` — this *is* that same shape, just one captured
+  page of it). Each entry also carries the `opencode_run_id`/`opencode_action`/
+  `opencode_outcome`/`opencode_detail` and `agenda_outcome`/`agenda_gate` fields, which
+  are `null` unless the Heart handler that fills them ran; the soak rig boots with them
+  all off.
 - **`soak-<date>.md`** — the rendered report (`scripts/heart_soak_report.py`):
   prose sections (RSS, tick duration, scheduling drift, decision distribution,
   circuit breaker, journal cross-check, non-idle entries) — not independently
@@ -425,7 +434,7 @@ key-prefix segment above (issue #67), not a field on this record either.
 | `exception` | string | present only on an exception log, redacted |
 | `stack` | string | present only when stack info was captured, redacted |
 
-### 5. Opencode run event (`host=<id>/kind=opencode/`, issue #76, `intervention` populated by issue #79)
+### 5. Opencode run event (`host=<id>/kind=opencode/`, issue #76, `intervention` populated by issue #79, `origin`/`day_close` by issue #101)
 
 One JSON object per line, written by
 `ansina.opencode.telemetry.OpencodeTelemetryWriter` — the third telemetry
@@ -439,21 +448,27 @@ field on this record either — shipped this way from birth, unlike
 | Field | Type | Notes |
 |---|---|---|
 | `t` | float (unix timestamp) | |
-| `run_id` | string \| null | stable across every line for one run; `null` only for an `intervention` line whose action (`pause_intake`) has no single triggering run |
-| `session_id` | string \| null | the OpenCode session id, when known |
+| `run_id` | string \| null | stable across every line for one run; `null` only for a line that belongs to no single run: an `intervention` whose action (`pause_intake`) has no single triggering run, and `day_close` |
+| `session_id` | string \| null | the OpenCode session the line's run is executing in, once known. `submitted` and `started` carry the **requested** session (`null` when the run will create its own; the parent's id when `fork` is true); `run_event` and the terminal lines carry the real one, which for a fork is the new child, so a fork's lines link parent to child. For `day_close`, the session that was closed |
 | `seq` | int | **0-based, monotonic per `run_id`**, `0` with no running counter when `run_id` is `null` — see "Gap detection" below |
-| `event` | string | `"submitted"`\|`"started"`\|`"run_event"`\|`"completed"`\|`"failed"`\|`"timeout"`\|`"cancelled"`\|`"intervention"` |
+| `event` | string | `"submitted"`\|`"started"`\|`"run_event"`\|`"completed"`\|`"failed"`\|`"timeout"`\|`"cancelled"`\|`"intervention"`\|`"day_close"` |
 
 Event-specific fields, present only on the matching `event` value:
 
 | `event` | Additional fields |
 |---|---|
-| `submitted` | `prompt` (string, **truncated preview**, never the full unbounded prompt), `continue_last`/`fork` (bool), `model`/`agent` (string), `auto_approve` (bool \| null) |
+| `submitted` | `prompt` (string, **truncated preview**, never the full unbounded prompt), `continue_last`/`fork` (bool), `model`/`agent` (string), `auto_approve` (bool \| null), `origin` (string — `"manual"`\|`"intervention"`\|`"agenda"`: the API, a Heart retry/nudge, or the agenda, meaning the Heart's gated start and the end-of-day handoff; the same values as `opencode_runs.origin`) |
 | `started` | none |
 | `run_event` | `raw_type` (string, redacted+truncated by the adapter), `payload` (string, the full redacted+truncated captured line — the lossless fallback), plus whichever of `tool`/`command`/`path` (a tool call), `permission`/`pattern`/`decision` (a permission denial), or `prompt_tokens`/`completion_tokens`/`cost` (a usage report) the payload happens to carry — a best-effort, forward-compatible passthrough, never a required classification (Ansina's own `RunEventType` classification is not a field on this line; consumers classify from `raw_type`) |
 | `completed`\|`failed`\|`timeout` | `exit_code` (int \| null), `duration_seconds` (float), `events_emitted`/`events_skipped` (int), `truncated` (bool), `error` (string \| null) |
 | `cancelled` | `duration_seconds` (float) — covers the one outcome `RunOutcome` cannot itself represent, since a cancelled run's own `asyncio.CancelledError` never resolves into one |
 | `intervention` | `action` (string — `"retry"`\|`"nudge"`\|`"compact"`\|`"pause_intake"`\|`"escalate_to_brain"`, the exact `ansina.opencode.interventions.OpencodeAction` values), `outcome` (string — `"applied"`\|`"declined"`\|`"unsupported"`\|`"error"`, the exact `ansina.heart.journal.OpencodeInterventionStatus` values), `detail` (string, short and code-generated — never model-authored text) |
+| `day_close` | `day` (string, the local `YYYY-MM-DD` in `[opencode] timezone`), `outcome` (string — `"compacted"`\|`"closed"`, the `opencode_sessions.status` the session ended in), `detail` (string, code-generated failure reason, empty when compacted), `handoff_run_id` (string \| null — the handoff run, whose own lines are in this family; null when its submission was refused), `compact_seconds` (float \| null — null when compaction was never attempted) |
+
+**Where `run_event` shapes come from**: the lines are the OpenCode server's own events
+(`session.*` types over its SSE stream), recorded with `raw_type` and classified by one
+lookup table. The older CLI `--format json` shapes remain in that table from real
+captures, but no runner produces them, so a consumer will not see them in this family.
 
 The Heart's bounded interventions on the OpenCode executor (issue #79,
 `ansina.heart.tick.opencode_intervention_handler.OpencodeInterventionHandler`,
@@ -465,6 +480,15 @@ the terminal statuses above) are unaffected by an intervention attempted
 against them — a `retry`/`nudge` is a *new* run with its own full event stream,
 linked back to the original only via `opencode_runs.retry_of` (not a field on
 this telemetry record).
+
+`day_close` (issue #101, `ansina.opencode.end_of_day.DayCloser`, gated by
+`[opencode.agenda] enabled`, default `false`) is one line per working day closed,
+written after the session row is updated, with `run_id` `null` and `seq` `0`. A day
+that never had a session writes none. Reading a day: the `agenda`-origin
+`submitted` lines are the Heart's starts and the handoff, the `day_close` line says
+whether the handoff and compaction worked, and the next day's kickoff `submitted` line
+(`fork: true`, `session_id` = the closed session) and its first `run_event` (the new
+child) link the two sessions.
 
 A line that would exceed the writer's own `max_line_bytes` cap (re-asserted
 independently of whatever truncation already happened at the adapter boundary)

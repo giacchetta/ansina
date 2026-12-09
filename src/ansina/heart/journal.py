@@ -40,6 +40,7 @@ from ansina.storage.database import Database
 
 if TYPE_CHECKING:
     from ansina.heart.tick.decision import TickDecision
+    from ansina.opencode.agenda_gates import StartGate
     from ansina.opencode.interventions import OpencodeAction
 
 
@@ -79,6 +80,21 @@ class OpencodeInterventionStatus(StrEnum):
     ERROR = "error"
 
 
+class AgendaStartStatus(StrEnum):
+    """What `heart.tick.agenda_start_handler.AgendaStartHandler` did with an `act`
+    decision. See issue #99. Defined here for the same reason as the two enums above:
+    `heart_journal.agenda_outcome`'s `CHECK` is a fact about this table's schema.
+
+    `STARTED`: a run was submitted. `GATED`: a deterministic gate refused (the
+    journal row names it in `agenda_gate`). `ERROR`: every gate passed but `submit()`
+    still refused (a race with the kill switch or the queue), so nothing started.
+    """
+
+    STARTED = "started"
+    GATED = "gated"
+    ERROR = "error"
+
+
 @dataclass(frozen=True, slots=True)
 class JournalEntry:
     """A row in `heart_journal` — one completed tick's decision and (for `act`/
@@ -108,6 +124,8 @@ class JournalEntry:
     opencode_action: OpencodeAction | None = None
     opencode_outcome: OpencodeInterventionStatus | None = None
     opencode_detail: str = ""
+    agenda_outcome: AgendaStartStatus | None = None
+    agenda_gate: StartGate | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Self:
@@ -119,11 +137,14 @@ class JournalEntry:
         # the same place/shape avoids a module-scope import of a package this
         # module's own callers don't all need loaded.
         from ansina.heart.tick.decision import TickDecision
+        from ansina.opencode.agenda_gates import StartGate
         from ansina.opencode.interventions import OpencodeAction
 
         brain_status = row["brain_status"]
         opencode_action = row["opencode_action"]
         opencode_outcome = row["opencode_outcome"]
+        agenda_outcome = row["agenda_outcome"]
+        agenda_gate = row["agenda_gate"]
         return cls(
             id=row["id"],
             created_at=row["created_at"],
@@ -150,6 +171,12 @@ class JournalEntry:
                 else None
             ),
             opencode_detail=row["opencode_detail"],
+            agenda_outcome=(
+                AgendaStartStatus(agenda_outcome)
+                if agenda_outcome is not None
+                else None
+            ),
+            agenda_gate=StartGate(agenda_gate) if agenda_gate is not None else None,
         )
 
 
@@ -182,6 +209,8 @@ class HeartJournalRepository:
         opencode_action: OpencodeAction | None = None,
         opencode_outcome: OpencodeInterventionStatus | None = None,
         opencode_detail: str = "",
+        agenda_outcome: AgendaStartStatus | None = None,
+        agenda_gate: StartGate | None = None,
     ) -> JournalEntry:
         """Inserts one row, then sweeps bounded retention as a documented side
         effect — the same "sweep on the already-writing path" shape
@@ -206,6 +235,12 @@ class HeartJournalRepository:
         populates *both* this widening's columns and the `brain_*` ones above on one
         shared second row, reusing the existing Brain-call journaling rather than
         inventing a second one.
+
+        `agenda_outcome`/`agenda_gate` (issue #99) are the widening for the Heart's
+        gated start: `heart.tick.agenda_start_handler.AgendaStartHandler` appends its
+        own second row the same way, with `opencode_run_id` the run it started (if
+        any), `opencode_detail` a short code-generated detail, and `agenda_gate` the
+        first failing gate when the outcome is `gated`.
         """
         entry_id = uuid.uuid4().hex
         with self._db.transaction() as cursor:
@@ -216,8 +251,8 @@ class HeartJournalRepository:
                      duration_seconds, brain_status, brain_detail,
                      brain_prompt_tokens, brain_completion_tokens,
                      opencode_run_id, opencode_action, opencode_outcome,
-                     opencode_detail)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     opencode_detail, agenda_outcome, agenda_gate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry_id,
@@ -235,6 +270,8 @@ class HeartJournalRepository:
                     opencode_action.value if opencode_action is not None else None,
                     opencode_outcome.value if opencode_outcome is not None else None,
                     opencode_detail,
+                    agenda_outcome.value if agenda_outcome is not None else None,
+                    agenda_gate.value if agenda_gate is not None else None,
                 ),
             )
             row = cursor.execute(

@@ -120,6 +120,16 @@ opencode_interventions = false
 # count.
 opencode_max_retries_per_run = 2
 
+# The Heart's gated start of the day's work (issue #99). Inside the deterministic
+# gates below, an `act` decision means "start work now": the Heart only says
+# whether, never what (the prompt is your kickoff_prompt/continue_prompt template),
+# which session (today's) or when. Gates, in order: [opencode.agenda] enabled, inside
+# the work window, intake not paused, no queued/running run, cooldown elapsed, daily
+# caps not reached. A refused act is journaled with the first failing gate's name.
+# Needs [opencode.agenda] enabled = true as well and is a no-op without it. false
+# (the default) is a byte-for-byte no-op. See docs/opencode.md, "Gated Heart start".
+agenda_start = false
+
 # No two of retry/nudge/pause_intake within this many ticks of each other.
 # Does NOT gate escalate_to_brain, which is the deliberate fallback once this
 # cooldown is itself what's blocking the other three.
@@ -613,7 +623,7 @@ inherit_env_names = []
 secret_env_names = []
 
 # Bounds every real call out to the `opencode` binary this section's own
-# preflight makes (--version, debug config) -- never touches the network
+# preflight makes (`opencode --version`) -- never touches the network
 # itself.
 preflight_timeout_seconds = 30.0
 
@@ -693,6 +703,12 @@ server_port = 4096
 # retried with backoff). Its shutdown grace window is shutdown_timeout_seconds.
 server_startup_timeout_seconds = 30.0
 
+# The IANA zone that defines a "day" for the daily OpenCode session (M12): every
+# run Ansina starts on its own during one calendar day goes into the same
+# session, and midnight in this zone starts a new one. Empty = the host's own
+# local zone. Example: "Europe/Madrid".
+timezone = ""
+
 # MCP servers handed to OpenCode, one [opencode.mcp.<name>] table each, mirroring
 # OpenCode's own `mcp` config and emitted verbatim into the generated config
 # (Ansina knows nothing about any server). The name may use letters, digits, "_"
@@ -725,6 +741,74 @@ server_startup_timeout_seconds = 30.0
 # type = "local"
 # command = ["some-mcp", "--stdio"]
 # environment = { SOME_TOKEN = "{env:SOME_TOKEN}" }
+#
+# GitHub's own MCP server, run locally over stdio (github.com/github/github-mcp-server;
+# check its README for the current flags). It reads its token from
+# GITHUB_PERSONAL_ACCESS_TOKEN, which the template fills from GITHUB_TOKEN in the
+# service's `.env`. Use an absolute `command` path (a LaunchDaemon's PATH is the one
+# fixed at install time), `--read-only` and only the toolsets the agent needs, and a
+# fine-grained token limited to the repos OpenCode works on with read-only
+# permissions. Tools appear as github_<tool> (e.g. github_get_file_contents).
+# `make opencode-github-mcp-smoke` verifies this end to end. See docs/opencode.md.
+#
+# [opencode.mcp.github]
+# type = "local"
+# command = ["/path/to/github-mcp-server", "stdio", "--read-only", "--toolsets", "repos,issues,pull_requests"]
+# environment = { GITHUB_PERSONAL_ACCESS_TOKEN = "{env:GITHUB_TOKEN}" }
+
+[opencode.agenda]
+# The operator's work window and prompt templates for the daily autonomy loop (M12).
+# CONFIGURATION ONLY: nothing here starts a run by itself (the Heart's gated start,
+# [heart.tick] agenda_start, is what acts on it). Off by default; with
+# enabled = false nothing below is required. The window is read in [opencode]
+# timezone (empty = the host's zone), the same zone that defines the daily session's
+# day. See docs/opencode.md, "Agenda".
+enabled = false
+
+# Days of the week the window applies to: any of mon tue wed thu fri sat sun
+# (lowercase, three letters). At least one.
+work_days = ["mon", "tue", "wed", "thu", "fri"]
+
+# 24-hour "HH:MM" text. work_start is inclusive, work_end exclusive, and
+# work_start must be earlier than work_end (a window cannot cross midnight).
+work_start = "09:00"
+work_end = "18:00"
+
+# Plain text, sent as-is: Ansina never rewrites it and has no idea what any skill
+# or tool it names is -- that is whatever you installed. All three are required when
+# enabled = true, and each must fit [opencode] max_prompt_chars once rendered.
+#
+# Exactly two placeholders exist: {date} (YYYY-MM-DD, in the zone above) and
+# {weekday} (e.g. Monday). Any other "{" or "}" is a load error, so a typo such as
+# {dat} cannot ship; there is no escape, so literal braces cannot be used.
+#
+# kickoff_prompt: sent when the day's session is created.
+# continue_prompt: sent on every later start that day.
+# handoff_prompt: used by the end-of-day handoff run.
+kickoff_prompt = ""
+continue_prompt = ""
+handoff_prompt = ""
+# Example:
+# kickoff_prompt = "It is {weekday} {date}. Use the `daily-plan` skill to pick up today's work."
+# continue_prompt = "Continue today's work ({weekday} {date}) where you left off."
+# handoff_prompt = "The work day ({date}) is ending. Summarize what is done and what is next."
+
+# The hard daily ceiling on runs the Heart starts on its own. A run of ANY origin
+# (Heart-started, POST /opencode/runs, retries, nudges) counts against it, but only a
+# Heart-started run is ever refused: manual runs, pause_intake and interventions are
+# counted and never blocked, and a cap never cancels a run already in progress. "Today"
+# is the calendar day in [opencode] timezone. The Heart's start reads these when
+# [heart.tick] agenda_start is on; see docs/opencode.md, "Daily budget".
+#
+# max_runs_per_day: runs created today, including queued ones. The next Heart start
+#   is refused once this many exist (gate name: daily_run_cap).
+max_runs_per_day = 6
+# max_run_minutes_per_day: wall-clock minutes of today's runs (a running run counts
+#   its elapsed time so far). Refused once reached (gate name: daily_minutes_cap).
+max_run_minutes_per_day = 240
+# min_gap_minutes: cooldown between a run ending and the next Heart start; 0 turns it
+#   off (gate name: cooldown).
+min_gap_minutes = 15
 
 [opencode.permission]
 # The deny-by-default permission block rendered into the generated

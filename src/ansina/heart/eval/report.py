@@ -4,6 +4,12 @@ The gate is computed here, not eyeballed from the raw numbers, so a bench run's
 pass/fail is reproducible: accuracy >= 0.90, zero false act/escalate on the
 `obviously_idle`-tagged fixture subset, zero parse-fallback rate, and p95 `generate()`
 latency <= 20% of `[heart.tick] interval_seconds`.
+
+Issue #100 adds one clause, present only when the run includes `agenda`-tagged
+fixtures (the gated-start bench): accuracy >= 0.90 on that tagged subset. Its
+zero-parse-fallback half is the existing whole-run clause, which already covers it.
+This gate was stated before the first real agenda run; do not loosen it to make a
+run pass — reconcile the wording or the fixtures, and re-measure.
 """
 
 from __future__ import annotations
@@ -11,7 +17,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from ansina.heart.eval.runner import BenchReport
+from ansina.heart.eval.runner import AGENDA_TAG, BenchReport
 from ansina.heart.tick.decision import TickDecision
 
 _MIN_ACCURACY = 0.90
@@ -45,6 +51,10 @@ def gate_result(report: BenchReport, *, interval_seconds: float) -> GateResult:
             report.latency_p95_seconds <= latency_threshold
         ),
     }
+    if AGENDA_TAG in report.recall_by_tag:
+        checks["accuracy >= 0.90 on agenda-tagged fixtures"] = (
+            report.recall_by_tag[AGENDA_TAG] >= _MIN_ACCURACY
+        )
     return GateResult(
         passed=all(checks.values()),
         checks=checks,

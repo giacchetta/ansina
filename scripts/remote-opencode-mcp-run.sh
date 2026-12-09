@@ -6,9 +6,11 @@
 #
 # The worktree has no gitignored files, so the host's real `ansina.toml` and `.env`
 # are taken from the main checkout (named by $1) — read-only, never copied back.
+# $2 names the smoke under scripts/ to run (default `opencode-mcp-smoke.sh`).
 set -uo pipefail
 
-main_checkout="${1:?usage: remote-opencode-mcp-run.sh <main-checkout-path>}"
+main_checkout="${1:?usage: remote-opencode-mcp-run.sh <main-checkout-path> [smoke-script]}"
+smoke_script="${2:-opencode-mcp-smoke.sh}"
 scratch="/tmp/ansina-opencode-mcp-remote"
 
 cd "$(dirname "$0")/.."
@@ -19,7 +21,7 @@ export ANSINA_SMOKE_ENV_FILE="$main_checkout/.env"
 
 {
     git log -1 --format='opencode-mcp-smoking %h (%s)'
-    scripts/opencode-mcp-smoke.sh
+    "scripts/$smoke_script"
 } 2>&1 | tee "$scratch/run.log"
 
 echo "${PIPESTATUS[0]}" >"$scratch/.exit"

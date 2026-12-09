@@ -23,6 +23,10 @@ from ansina.brain.provider import BrainProvider
 from ansina.config.settings import Settings, TickSettings
 from ansina.heart.journal import HeartJournalRepository
 from ansina.heart.runtime import HeartRuntime
+from ansina.heart.tick.agenda_start_handler import (
+    AgendaStartHandler,
+    AgendaStartTarget,
+)
 from ansina.heart.tick.brain_escalation_handler import BrainEscalationHandler
 from ansina.heart.tick.decision import TickDecision, parse_decision
 from ansina.heart.tick.fault_injection import (
@@ -42,10 +46,13 @@ from ansina.heart.tick.snapshot import (
     build_prompt,
     collect_items,
 )
+from ansina.heart.tick.sources.agenda_state import AgendaStateSource
 from ansina.heart.tick.sources.daemon_state import DaemonStateSource, ReadinessRegistry
 from ansina.heart.tick.sources.opencode_state import OpencodeStateSource
 from ansina.heart.tick.sources.recent_journal import RecentJournalSource
 from ansina.logging import get_logger
+from ansina.opencode.agenda import Agenda
+from ansina.opencode.agenda_gates import AgendaGates
 from ansina.storage.database import Database
 
 logger = get_logger(__name__)
@@ -124,6 +131,14 @@ class TickLifecycle(Protocol):
     async def stop(self) -> None: ...
 
 
+class OpencodeTickTarget(OpencodeInterventionTarget, AgendaStartTarget, Protocol):
+    """What `build_tick_loop` needs from the OpenCode executor: the intervention
+    surface (issue #79) plus the one `submit()` the gated agenda start (issue #99)
+    calls. Satisfied structurally by `OpencodeRunService`, the same
+    inheritance-widened Protocol precedent as `OpencodeInterventionTarget` itself.
+    """
+
+
 class TickLoopFactory(Protocol):
     """The shape of `build_tick_loop` (and any test double standing in for it) —
     `create_app`'s `tick_loop_factory` parameter. A plain `Callable[...]` type alias
@@ -167,7 +182,9 @@ class TickLoopFactory(Protocol):
     precedent) — the concrete `OpencodeRunService` `create_app` already builds
     satisfies the wider Protocol with no code change there, since this issue adds
     `apply_intervention`/`recent_retryable_runs`/`record_intervention_telemetry`
-    to the service itself.
+    to the service itself. Issue #99 widens it a last time to `OpencodeTickTarget`
+    (adding `submit()` for the gated agenda start), again with no change to the
+    service.
     """
 
     def __call__(
@@ -179,7 +196,7 @@ class TickLoopFactory(Protocol):
         db: Database,
         readiness: ReadinessRegistry,
         brain: BrainProvider | None,
-        opencode: OpencodeInterventionTarget | None,
+        opencode: OpencodeTickTarget | None,
     ) -> TickController: ...
 
 
@@ -688,7 +705,7 @@ def build_tick_loop(
     db: Database,
     readiness: ReadinessRegistry,
     brain: BrainProvider | None,
-    opencode: OpencodeInterventionTarget | None,
+    opencode: OpencodeTickTarget | None,
 ) -> TickLoop:
     """The default `tick_loop_factory` for `create_app` — wires a `TickLoop` to
     `settings.heart.tick`, then registers its snapshot sources and the default
@@ -723,9 +740,14 @@ def build_tick_loop(
     `JournalDecisionHandler`/`BrainEscalationHandler` (if present), before
     `FaultInjector` (if present), per that issue's own explicit composition
     instruction ("`FaultInjector` stays composed last ... this handler slots
-    before it"). Issue #72: when `fault_injection.enabled` is `True`, the
-    `FaultInjector` is composed last, so an injected failure is always recorded as
-    the tick's outcome, never evidence it never happened. `CompositeDecisionHandler`
+    before it"). Issue #99: when `settings.heart.tick.agenda_start` **and**
+    `settings.opencode.agenda.enabled` are `True` and `opencode` is not `None`,
+    `AgendaStartHandler` is composed after the intervention handler (so a retry
+    queued this tick already trips its `run_active` gate) and `AgendaStateSource`
+    is registered with it; otherwise neither exists. Issue #72: when
+    `fault_injection.enabled` is `True`, the `FaultInjector` is composed last, so
+    an injected failure is always recorded as the tick's outcome, never evidence it
+    never happened. `CompositeDecisionHandler`
     only wraps `decision_handler` when more than one handler is actually in play —
     with every flag off, `decision_handler` stays the bare `JournalDecisionHandler`
     instance, the exact object graph this function has always built when all three
@@ -792,6 +814,30 @@ def build_tick_loop(
             )
         )
 
+    # Issue #99: the gated agenda start. Needs the flag, `[opencode.agenda] enabled`
+    # and a live executor; anything less leaves the handler graph and the snapshot
+    # sources exactly as they were. The same `AgendaGates` feeds the Heart's snapshot
+    # source and the handler's enforcement so the two can never disagree.
+    agenda_gates: AgendaGates | None = None
+    if (
+        tick_settings.agenda_start
+        and settings.opencode.agenda.enabled
+        and opencode is not None
+    ):
+        agenda_gates = AgendaGates.from_settings(
+            settings.opencode, db, intake_paused=lambda: opencode.intake_paused
+        )
+        handlers.append(
+            AgendaStartHandler(
+                agenda_gates,
+                Agenda.from_settings(settings.opencode),
+                opencode,
+                journal_repository,
+                max_entries=journal_settings.max_entries,
+                retention_days=journal_settings.retention_days,
+            )
+        )
+
     fault_injector: FaultInjector | None = None
     fault_settings = tick_settings.fault_injection
     if fault_settings.enabled:
@@ -830,6 +876,8 @@ def build_tick_loop(
                 recent_window_minutes=tick_settings.opencode_recent_window_minutes,
             )
         )
+    if agenda_gates is not None:
+        loop.add_source(AgendaStateSource(agenda_gates))
     if opencode_intervention_policy is not None:
         opencode_intervention_policy.bind(loop)
     if fault_injector is not None:

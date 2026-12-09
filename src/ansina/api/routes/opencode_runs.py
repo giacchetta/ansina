@@ -33,7 +33,7 @@ from ansina.api.problems import (
 from ansina.auth.clock import parse_iso
 from ansina.errors import OpencodeRunFailedError
 from ansina.opencode.events import RunRequest
-from ansina.opencode.repository import OpencodeRun
+from ansina.opencode.repository import OpencodeRun, OpencodeRunOrigin
 
 if TYPE_CHECKING:
     from ansina.opencode.service import OpencodeRunService
@@ -110,6 +110,7 @@ class OpencodeRunOut(BaseModel):
     duration_seconds: float | None
     retry_of: str | None
     intervention_count: int
+    origin: OpencodeRunOrigin
 
     @classmethod
     def from_model(cls, run: OpencodeRun) -> OpencodeRunOut:
@@ -134,6 +135,7 @@ class OpencodeRunOut(BaseModel):
             duration_seconds=run.duration_seconds,
             retry_of=run.retry_of,
             intervention_count=run.intervention_count,
+            origin=run.origin,
         )
 
 

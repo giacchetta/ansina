@@ -135,6 +135,21 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _redact_values(value: object) -> object:
+    """`value` with `redact()` applied to every string in it, *before* it is
+    serialized. Redacting the serialized line instead lets a pattern's value span
+    (`token=<value>`) swallow the backslash that escapes the next quote, leaving a
+    line that is no longer valid JSON.
+    """
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: _redact_values(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_redact_values(item) for item in value]
+    return value
+
+
 def _extract_known_fields(payload: str) -> dict[str, Any]:
     """Best-effort: if `payload` parses as a JSON object, returns whichever of
     `_KNOWN_EVENT_FIELDS` it carries. Returns `{}` on anything else (not valid
@@ -181,10 +196,20 @@ class OpencodeTelemetryWriter:
         self._seq_by_run: dict[str, int] = {}
 
     def record_submitted(
-        self, run_id: str, session_id: str | None, request: RunRequest
+        self,
+        run_id: str,
+        session_id: str | None,
+        request: RunRequest,
+        *,
+        origin: str,
     ) -> None:
         """`event: "submitted"` — the first line for a run, before any
-        subprocess exists. `request.prompt` is previewed (truncated here,
+        subprocess exists. `origin` is the plain-string value of
+        `ansina.opencode.repository.OpencodeRunOrigin` (`manual`/`intervention`/
+        `agenda`), who started the run — a string, like `record_intervention`'s
+        `outcome`, so this module imports nothing it does not need. `session_id`
+        is the *requested* session: `None` when the run will create one, the parent
+        when `request.fork` is set. `request.prompt` is previewed (truncated here,
         redacted uniformly by `_write` below) since it is arbitrary,
         unbounded user input that has never passed through `ansina.logging.
         redaction.redact` anywhere else in this codebase.
@@ -203,6 +228,7 @@ class OpencodeTelemetryWriter:
                 "model": request.model,
                 "agent": request.agent,
                 "auto_approve": request.auto_approve,
+                "origin": origin,
             },
         )
 
@@ -291,6 +317,39 @@ class OpencodeTelemetryWriter:
             {"action": action.value, "outcome": outcome, "detail": detail},
         )
 
+    def record_day_close(
+        self,
+        session_id: str,
+        *,
+        day: str,
+        outcome: str,
+        detail: str,
+        handoff_run_id: str | None,
+        compact_seconds: float | None,
+    ) -> None:
+        """`event: "day_close"` — how the end-of-day step ended one day's session
+        (issue #101, `ansina.opencode.end_of_day.DayCloser`): `outcome` is
+        `"compacted"` or `"closed"` (the `opencode_sessions.status` it ended in),
+        `detail` the code-generated failure reason (empty when compacted).
+        `run_id` is `None`: the day close belongs to no single run, so the handoff
+        run it submitted is named by `handoff_run_id` (`None` when that submit was
+        refused) and `compact_seconds` is how long the compaction took (`None` when
+        it was never attempted). Never terminal, `seq` is `0` — the same shape as an
+        intervention with no run.
+        """
+        self._write(
+            None,
+            session_id,
+            "day_close",
+            {
+                "day": day,
+                "outcome": outcome,
+                "detail": detail,
+                "handoff_run_id": handoff_run_id,
+                "compact_seconds": compact_seconds,
+            },
+        )
+
     def _next_seq(self, run_id: str | None, *, terminal: bool) -> int:
         if run_id is None:
             return 0
@@ -318,7 +377,9 @@ class OpencodeTelemetryWriter:
                 "event": event,
                 **fields,
             }
-            serialized = redact(json.dumps(line, separators=(",", ":"), default=str))
+            serialized = json.dumps(
+                _redact_values(line), separators=(",", ":"), default=str
+            )
             if len(serialized.encode("utf-8")) > self._max_line_bytes:
                 serialized = json.dumps(
                     {

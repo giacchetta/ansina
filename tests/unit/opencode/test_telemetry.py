@@ -15,6 +15,7 @@ from ansina.opencode.events import (
 from ansina.opencode.interventions import OpencodeAction
 from ansina.opencode.telemetry import (
     OpencodeTelemetryWriter,
+    _redact_values,
     build_opencode_telemetry_writer,
 )
 from ansina.telemetry.rotation import SpooledRotatingWriter
@@ -60,7 +61,7 @@ def test_record_submitted_writes_prompt_preview_and_request_fields(
     writer = _make_writer(tmp_path)
     request = RunRequest(prompt="say hello", model="claude", agent="build", fork=False)
 
-    writer.record_submitted("run-1", "session-1", request)
+    writer.record_submitted("run-1", "session-1", request, origin="manual")
 
     [line] = _read_lines(tmp_path)
     assert line["event"] == "submitted"
@@ -73,6 +74,7 @@ def test_record_submitted_writes_prompt_preview_and_request_fields(
     assert line["agent"] == "build"
     assert line["continue_last"] is False
     assert line["fork"] is False
+    assert line["origin"] == "manual"
     assert line["auto_approve"] is None
 
 
@@ -276,7 +278,7 @@ def test_seq_is_monotonic_per_run_and_resets_after_a_terminal_event(
         duration_seconds=1.0,
     )
 
-    writer.record_submitted("run-1", None, request)
+    writer.record_submitted("run-1", None, request, origin="manual")
     writer.record_started("run-1", None)
     writer.record_event("run-1", None, event)
     writer.record_event("run-1", None, event)
@@ -284,7 +286,7 @@ def test_seq_is_monotonic_per_run_and_resets_after_a_terminal_event(
     # A second run reusing the same run_id string after the first one's
     # terminal event starts its own seq back at 0 — proves the internal
     # per-run counter was popped, not merely incremented further.
-    writer.record_submitted("run-1", None, request)
+    writer.record_submitted("run-1", None, request, origin="manual")
 
     lines = _read_lines(tmp_path)
     assert [line["seq"] for line in lines[:5]] == [0, 1, 2, 3, 4]
@@ -295,8 +297,8 @@ def test_seq_counters_are_independent_across_concurrent_runs(tmp_path: Path) -> 
     writer = _make_writer(tmp_path)
     request = RunRequest(prompt="hi")
 
-    writer.record_submitted("run-a", None, request)
-    writer.record_submitted("run-b", None, request)
+    writer.record_submitted("run-a", None, request, origin="manual")
+    writer.record_submitted("run-b", None, request, origin="manual")
     writer.record_started("run-a", None)
     writer.record_started("run-b", None)
 
@@ -315,7 +317,7 @@ def test_a_registered_secret_in_the_prompt_is_masked_in_the_written_line(
     register_secret("super-secret-value-123456")
     try:
         request = RunRequest(prompt="use this token: super-secret-value-123456")
-        writer.record_submitted("run-1", None, request)
+        writer.record_submitted("run-1", None, request, origin="manual")
 
         raw_line = (tmp_path / "opencode.jsonl").read_text().splitlines()[0]
         assert "super-secret-value-123456" not in raw_line
@@ -343,11 +345,42 @@ def test_a_registered_secret_in_an_event_payload_is_masked(tmp_path: Path) -> No
         clear_secrets()
 
 
+def test_a_token_query_parameter_in_a_payload_is_masked_and_the_line_stays_valid_json(
+    tmp_path: Path,
+) -> None:
+    """A tool result carrying `...?token=<value>` (a raw download URL) is masked,
+    and masking must not eat the backslash that escapes the quote after it: the
+    written line has to stay one valid JSON object."""
+    writer = _make_writer(tmp_path)
+    event = RunEvent(
+        type=RunEventType.OTHER,
+        raw_type="x",
+        payload='{"url": "https://example.test/f?token=abc123", "after": 1}',
+        sequence=0,
+    )
+
+    writer.record_event("run-1", None, event)
+
+    raw_line = (tmp_path / "opencode.jsonl").read_text().splitlines()[0]
+    assert "abc123" not in raw_line
+    [line] = _read_lines(tmp_path)
+    assert json.loads(str(line["payload"])) == {
+        "url": "https://example.test/f?token=***",
+        "after": 1,
+    }
+
+
+def test_redact_values_masks_strings_nested_in_lists_and_leaves_other_types() -> None:
+    redacted = _redact_values({"a": ["x?token=abc", ("y", 3)], "b": None, "c": 1.5})
+
+    assert redacted == {"a": ["x?token=***", ["y", 3]], "b": None, "c": 1.5}
+
+
 def test_an_oversized_line_falls_back_to_the_minimal_envelope(tmp_path: Path) -> None:
     writer = _make_writer(tmp_path, max_line_bytes=80)
     request = RunRequest(prompt="x" * 1_000)
 
-    writer.record_submitted("run-1", "session-1", request)
+    writer.record_submitted("run-1", "session-1", request, origin="manual")
 
     [line] = _read_lines(tmp_path)
     assert line["event"] == "submitted"
@@ -484,3 +517,58 @@ def test_record_intervention_is_never_terminal_for_a_runs_own_seq(
     assert lines[1]["event"] == "intervention"
     assert lines[1]["seq"] == 1
     assert lines[2]["seq"] == 2  # the counter kept advancing, never reset
+
+
+def test_record_submitted_carries_who_started_the_run_and_the_requested_session(
+    tmp_path: Path,
+) -> None:
+    writer = _make_writer(tmp_path)
+    request = RunRequest(prompt="kick off", session_id="ses_parent", fork=True)
+
+    writer.record_submitted("run-1", "ses_parent", request, origin="agenda")
+
+    [line] = _read_lines(tmp_path)
+    assert line["origin"] == "agenda"
+    assert (line["session_id"], line["fork"]) == ("ses_parent", True)
+
+
+def test_record_day_close_writes_one_run_less_line(tmp_path: Path) -> None:
+    writer = _make_writer(tmp_path)
+
+    writer.record_day_close(
+        "ses_1",
+        day="2026-05-04",
+        outcome="compacted",
+        detail="",
+        handoff_run_id="run-9",
+        compact_seconds=12.5,
+    )
+    writer.record_day_close(
+        "ses_2",
+        day="2026-05-05",
+        outcome="closed",
+        detail="handoff run refused: intake is paused",
+        handoff_run_id=None,
+        compact_seconds=None,
+    )
+
+    compacted, closed = _read_lines(tmp_path)
+    assert compacted["event"] == "day_close"
+    assert (compacted["run_id"], compacted["session_id"], compacted["seq"]) == (
+        None,
+        "ses_1",
+        0,
+    )
+    assert (compacted["day"], compacted["outcome"], compacted["detail"]) == (
+        "2026-05-04",
+        "compacted",
+        "",
+    )
+    assert (compacted["handoff_run_id"], compacted["compact_seconds"]) == (
+        "run-9",
+        12.5,
+    )
+    assert closed["outcome"] == "closed"
+    assert closed["detail"] == "handoff run refused: intake is paused"
+    assert (closed["handoff_run_id"], closed["compact_seconds"]) == (None, None)
+    assert closed["seq"] == 0

@@ -139,6 +139,27 @@ allow for an executor with real `bash`/`edit` reach.
   takes an Ansina restart (config and environment are snapshotted when the server
   is built). Check what OpenCode actually loaded with `GET /api/mcp` on the
   supervised server (status `connected` / `needs_auth` / `failed`).
+  **Example: GitHub's MCP server** (`github-mcp-server`, run locally over stdio;
+  confirm flags and tool names against its own README, they change). Put
+  `GITHUB_TOKEN=...` in `.env` and configure:
+
+  ```toml
+  [opencode.mcp.github]
+  type = "local"
+  command = ["/path/to/github-mcp-server", "stdio", "--read-only", "--toolsets", "repos,issues,pull_requests"]
+  environment = { GITHUB_PERSONAL_ACCESS_TOKEN = "{env:GITHUB_TOKEN}" }
+  ```
+
+  The server reads its token from `GITHUB_PERSONAL_ACCESS_TOKEN`; the template fills it
+  from the `.env` name, so the TOML never holds the value. Give `command` an absolute
+  path (a LaunchDaemon's `PATH` is the one fixed at install time). `--read-only` and a
+  narrow `--toolsets` keep the model's menu small; they are not the security boundary,
+  **the token is**: because a configured server's tools run without a per-call gate,
+  use a fine-grained token granted only the repos OpenCode works on, with read-only
+  permissions (grant write only when you want the agent to write). A token that can
+  reach more than that hands every repo it reaches to an autonomous agent. Tools are
+  named `github_<tool>` (`github_get_file_contents`, ...). Ansina knows nothing about
+  GitHub; this is configuration only.
 - **A deny-by-default permission block** (`[opencode.permission]`) — `"*": "deny"` is
   always the floor; `edit`/`bash` are Ansina's own typed modes (`workspace`/
   `allowlist`/`denylist`), translated into OpenCode's native glob-map shape by
@@ -268,6 +289,21 @@ SQLite. The model and key come from the same `ansina.toml`/`.env` the service us
 the remote form runs from a throwaway `git worktree` so a daemon already running from
 the host's checkout is never disturbed.
 
+`make opencode-github-mcp-smoke` (or `make remote-opencode-github-mcp`, same worktree
+driver) does the same for the real GitHub MCP server: it adds no table, it tests the
+host's own `[opencode.mcp.github]` with the token from `.env`. Besides the token, the
+env file sets `ANSINA_SMOKE_GITHUB_ALLOWED_REPOS` (comma-separated `owner/name`, every
+repo the token is meant to reach) and `ANSINA_SMOKE_GITHUB_DENIED_REPOS` (comma-separated
+**private** `owner/name` the token is not granted; a public repo is readable by any
+token, so it would prove nothing and is refused). Before anything boots it probes GitHub directly
+and refuses a token that cannot read an allowed repo or that can read a denied one. It then checks that `GET /api/mcp` on the
+supervised server shows `github` as `connected`; that a real run calls the read-only
+`get_file_contents` on an allowed repo, succeeds, counts the tool call, has zero
+permission denials, and that an entry name GitHub itself lists for that repo reached
+its telemetry; that the token appears in no telemetry file, daemon log or SQLite file;
+and, over the configured server's own stdio, that the token reads the allowed repo
+(control) and cannot read the denied ones.
+
 Every classified event is recorded (`RunEvent.type`/`raw_type`/`payload` — `payload`
 truncated to `[opencode] max_event_bytes` and redacted). `RunEventType` has only the
 members real v2.1.4 captures justified (`tool_call`, `tool_result`, `permission_denied`,
@@ -371,24 +407,25 @@ always sees Ansina's current config.
 
 ## Run telemetry: `kind=opencode/`
 
-Issue #76 adds `ansina.opencode.telemetry.OpencodeTelemetryWriter` — the third
-telemetry *shape* alongside M7's interval sampler and log mirror (see
-`docs/dev-mode.md`): one JSON line per run-lifecycle event (`submitted`,
-`started`, each in-run event, a terminal `completed`/`failed`/`timeout`/
-`cancelled`, and an `intervention` event — reserved at #76, populated by issue
-#79's `OpencodeInterventionHandler`), through the same generic
-`SpooledRotatingWriter` under its own `"opencode"` file family,
-shipped by Vector's third source/sink pair (`deploy/vector.toml`) to
-`host=<id>/kind=opencode/dt=<date>/`. This is a deliberate, load-bearing
-sequencing decision, not an afterthought: a run must not be submittable over
-HTTP before its own trace is already shipping — see `docs/ml/corpus-contract.md`'s
-"Opencode run event" family for the full field reference and its `seq`-based
-gap-detection property.
-
-**Wired in as of issue #77**: `build_opencode_telemetry_writer(settings)` is the
+`ansina.opencode.telemetry.OpencodeTelemetryWriter` is the third telemetry *shape*
+alongside the interval sampler and log mirror (see `docs/dev-mode.md`): one JSON line
+per lifecycle event (`submitted`, `started`, each in-run event, a terminal
+`completed`/`failed`/`timeout`/`cancelled`, an `intervention` line for each Heart
+intervention, and a `day_close` line for each closed working day), through the same
+generic `SpooledRotatingWriter` under its own `"opencode"` file family, shipped by
+Vector's third source/sink pair (`deploy/vector.toml`) to
+`host=<id>/kind=opencode/dt=<date>/`. This is a deliberate, load-bearing sequencing
+decision, not an afterthought: a run must not be submittable over HTTP before its own
+trace is already shipping. `build_opencode_telemetry_writer(settings)` is the
 telemetry half `ansina.opencode.service.build_opencode_run_service` constructs
-alongside `build_opencode_service`'s own runner — see "Submitting a run over
-HTTP" below for the route that drives both.
+alongside the runner; see "Submitting a run over HTTP" below for the route that drives
+both, and `docs/ml/corpus-contract.md`'s "Opencode run event" family for the full field
+reference and its `seq`-based gap-detection property.
+
+The `run_event` lines are the server's own events (`session.*` types over its SSE
+stream), recorded with their raw type and classified by one lookup table. The older
+CLI `--format json` shapes remain in that table from real captures, but no runner
+produces them.
 
 ## Submitting a run over HTTP
 
@@ -447,9 +484,8 @@ wrapping `make opencode-smoke` instead.
 
 ## The Heart's bounded interventions
 
-Issue #79 gives the Heart its first ability to act on OpenCode, within a fixed,
-enumerable set — never free-form, never model-authored text reaching a
-subprocess argv/prompt/path. Gated by `[heart.tick] opencode_interventions`
+The Heart can act on OpenCode within a fixed, enumerable set, never free-form and
+never with model-authored text reaching a prompt, session id or path. Gated by `[heart.tick] opencode_interventions`
 (default `false`, a byte-for-byte no-op — `build_tick_loop` never constructs the
 handler at all), composed alongside `JournalDecisionHandler`/
 `BrainEscalationHandler`/`FaultInjector` in `heart.tick.loop.build_tick_loop`.
@@ -460,12 +496,14 @@ handler at all), composed alongside `JournalDecisionHandler`/
   (no session continuation), up to `[heart.tick] opencode_max_retries_per_run`
   attempts per run.
 - **`nudge`** — resubmits a fixed, code-generated continuation prompt against a
-  stalled run's own `--session`, since `AgentRunner` is one-shot per call with no
-  interactive stdin to send more input to a still-running process.
-- **`compact`** — ships a real, verified `unsupported` outcome. A compact entry point
-  does exist (`POST /api/session/{id}/compact`, "Compact session" in the binary's own
-  `/openapi.json`), but nothing in Ansina calls it: the CLI never had a flag for it and
-  `OpencodeHttpRunner` does not use it. A documented no-op, not a silent gap.
+  stalled run's own session, since `run()` is one call per turn and a turn that is
+  still running cannot be sent more input.
+- **`compact`** — compacts the run's session on the supervised server
+  (`POST /api/session/{id}/compact`, then a wait for the compaction to finish). It is
+  `applied` when the compaction completes, `error` (with the reason) when it fails or
+  times out, and `declined` for a run that has no session. The policy never selects it
+  today (no signal reports context pressure); the end of the working day uses the same
+  call (see "End of day" below).
 - **`pause_intake`** — calls the exact same `OpencodeRunService.pause_intake()`
   method `POST /opencode/intake/pause` does.
 - **`escalate_to_brain`** — reuses `BrainEscalationHandler`'s own
@@ -481,34 +519,240 @@ issue #78's `OpencodeStateSource` already reports), bounded by three budgets
 Heart's own model output is consumed only as "act / don't act"
 (`TickDecision.ACT`) — never as the action or the target run id.
 
-Every attempt — applied, declined, unsupported, or errored — is journaled as a
+Every attempt — applied, declined, or errored — is journaled as a
 second `heart_journal` row (sharing the triggering tick's `tick_number`,
 `decision=act`; see `0013_heart_journal_opencode_intervention.sql`) and emitted
-as the `intervention` line in the `kind=opencode/` telemetry stream (reserved by
-issue #76, populated here) — see `docs/ml/corpus-contract.md`'s "Opencode run
-event" family for the full field reference.
+as the `intervention` line in the `kind=opencode/` telemetry stream — see
+`docs/ml/corpus-contract.md`'s "Opencode run event" family for the full field
+reference.
+
+## Agenda
+
+`[opencode.agenda]` is the operator's work window and prompt templates for the daily
+autonomy loop. It is **configuration only**: nothing in it starts a run (the Heart's
+gated start, below, is what acts on it), and with `enabled = false` (the default)
+nothing in it is required.
+
+```toml
+[opencode]
+timezone = "Europe/Madrid"          # the zone the window below is read in
+
+[opencode.agenda]
+enabled = true
+work_days = ["mon", "tue", "wed", "thu", "fri"]
+work_start = "09:00"                # inclusive, 24-hour "HH:MM"
+work_end = "18:00"                  # exclusive; must be later than work_start
+kickoff_prompt = "It is {weekday} {date}. Use the `daily-plan` skill to pick up today's work."
+continue_prompt = "Continue today's work ({weekday} {date}) where you left off."
+handoff_prompt = "The work day ({date}) is ending. Summarize what is done and what is next."
+```
+
+- **The window** is the listed `work_days`, from `work_start` up to (not including)
+  `work_end`, on the wall clock of `[opencode] timezone` (empty = the host's zone).
+  `ansina.opencode.agenda.Agenda.in_work_window(now)` answers it for an aware
+  datetime: the instant is converted to the zone first, so the local weekday counts
+  (late Monday in UTC can already be Tuesday in Tokyo) and a daylight-saving change
+  moves the window with the clock, not with the UTC offset. A window cannot cross
+  midnight.
+- **The prompts** are plain text from `ansina.toml`, never altered by a model, and
+  Ansina has no knowledge of any tool they name: they refer to whatever skill you
+  installed (see `skills_dir`). `kickoff_prompt` is sent when the day's session is
+  created, `continue_prompt` on every later start that day, `handoff_prompt` by the
+  end-of-day handoff run.
+- **Exactly two placeholders**: `{date}` (`YYYY-MM-DD` in the zone) and `{weekday}`
+  (English, e.g. `Monday`). Any other `{` or `}` is a load error, so a typo like
+  `{dat}` cannot ship; there is no escape, so a prompt cannot contain literal braces.
+- **Refused at load** (a `ConfigError` naming the key): a time that is not `"HH:MM"`,
+  an unknown weekday or an empty `work_days`, `work_start` not earlier than
+  `work_end`, an unknown placeholder (checked even while disabled), an empty prompt
+  while `enabled = true`, and a prompt whose longest rendering exceeds
+  `max_prompt_chars`.
+
+## Daily budget
+
+The same `[opencode.agenda]` table carries the hard ceiling behind the Heart's
+decision to start work on its own. Like the window it is **configuration plus a
+pure check**: `ansina.opencode.budget.AgendaBudget.check()` returns which gate (if
+any) refuses a Heart-started run, and nothing here starts or stops a run.
+
+```toml
+[opencode.agenda]
+max_runs_per_day = 6               # runs created today
+max_run_minutes_per_day = 240      # wall-clock minutes of today's runs
+min_gap_minutes = 15               # cooldown after a run ends; 0 = off
+```
+
+- **What is counted:** every run in `opencode_runs` created today, whatever its
+  origin (Heart-started, `POST /opencode/runs`, retries, nudges), so the cap cannot
+  be sidestepped. It reads the table on every call, so a restart loses nothing.
+  "Today" is the calendar day in `[opencode] timezone`, the daily session's day.
+- **What is gated:** Heart-started runs only. Manual runs, `pause_intake` and
+  interventions are counted and never blocked, and a cap never cancels a run that is
+  already in progress (a running run's elapsed time still counts, so it can push the
+  *next* start over the cap).
+- **Gate names**, checked in this order, first one wins: `daily_run_cap` (runs today
+  >= `max_runs_per_day`: the Nth run starts, the N+1th is refused),
+  `daily_minutes_cap` (minutes today >= `max_run_minutes_per_day`) and `cooldown`
+  (the newest run ended less than `min_gap_minutes` ago; a run still running is not
+  a cooldown, whether the executor is busy is a separate question).
+- **Minutes** are a run's recorded duration; a queued run counts none, a running one
+  its time so far. A run swept to `failed` after a crash has no duration and counts
+  from its start to the boot-time sweep, which can overstate by the downtime (the
+  safe direction for a ceiling).
+- `AgendaBudget.usage().runs_summary` renders `"N of M runs used today"` for the
+  Heart's state snapshot.
+
+## Gated Heart start
+
+Inside deterministic gates, the Heart's `act` decision means **"start work now"**.
+This is the one place the Heart creates work (it amends the earlier rule that the
+Heart never starts new work), so it is deliberately narrow:
+
+- **The Heart decides *whether*, nothing else.** Its reply is consumed only as
+  act / don't act. It never chooses the prompt (your `kickoff_prompt` /
+  `continue_prompt`), the session (today's) or the time (the gates). Its raw output
+  is never given to the handler, so it cannot reach a prompt, a session id or an
+  argv.
+- **Off by default.** It needs both `[opencode.agenda] enabled = true` and
+  `[heart.tick] agenda_start = true`; either one off leaves the daemon exactly as it
+  was (same handlers, same snapshot).
+
+```toml
+[heart.tick]
+agenda_start = true
+```
+
+- **The gates**, checked on every `act`, first failure wins and is named in the
+  journal: `disabled` (agenda off), `outside_window` (not a work day, or outside
+  `work_start`..`work_end`), `intake_paused`, `run_active` (a run is queued or
+  running), then the daily budget's `cooldown`, `daily_run_cap`, `daily_minutes_cap`.
+  If any fails, nothing starts.
+- **When every gate is open** the handler sends `kickoff_prompt` when today has no
+  session yet, else `continue_prompt`, as a run in the daily session, recorded as
+  `origin = "agenda"` (runs through the API are `manual`, a Heart retry or nudge is
+  `intervention`; `GET /opencode/runs` shows it).
+- **What the Heart sees** (`agenda_state` in its snapshot): whether the window is
+  open, whether the executor is idle or busy, whether today's session started, how
+  many of the day's runs are used, and how long ago the last run ended and how it
+  went. "Window open, executor idle" reads as work pending. It sees nothing about
+  the board.
+- **The journal** (`GET /heart/journal`) gets a second row on the same tick for
+  every `act`: `agenda_outcome` is `started` (`opencode_run_id` is the run and
+  `opencode_detail` says which prompt), `gated` (`agenda_gate` names the gate) or
+  `error` (every gate passed but the run was still refused, for example intake was
+  paused a moment later; `opencode_detail` has the reason).
+
+## End of day
+
+When `[opencode.agenda] enabled = true`, Ansina closes each working day by itself.
+This is a fixed time, not a Heart decision, and it runs even with the Heart off.
+
+- **At `work_end`** (checked every 30 seconds, and only while no run is queued or
+  running) Ansina sends your `handoff_prompt` as one run into that day's session, waits
+  for it, compacts the session, and records it as `compacted`. A day that ended while
+  the daemon was down is closed the same way when it comes back.
+- **The next morning's first run forks the compacted session**, so yesterday's
+  context carries over natively; no summary text is copied. The new session records
+  the one it came from (`opencode_sessions.seeded_from`).
+- **If the handoff run or the compaction fails, the day still closes.** The session is
+  recorded as `closed` with the reason (`close_detail`), the failure is logged as a
+  warning (`end of day: the day closed without a summary`), and nothing is retried.
+  The next kickoff starts a fresh session and its prompt ends with a fixed note that
+  no summary of the previous day exists. If you pause intake, the handoff is refused
+  and the day closes this way.
+- **If the daemon stops mid-handoff** the session stays `active` and the next boot
+  closes it.
+
+The handoff run counts toward the daily run and minutes caps like any run, but is
+never blocked by them.
+
+**Telemetry for a day.** Each run's `submitted` line in the `kind=opencode/` stream
+says who started it (`origin`: `manual`, `intervention` or `agenda`; the handoff is
+`agenda`). Every close writes one `day_close` line: `compacted` or `closed`, the reason,
+the handoff run's id and how long the compaction took. A run's lines name the session it
+ran in once it is known, so a fork's `submitted` line carries yesterday's session and
+its events carry the new one. Together these answer "did the day close, how, and did
+the next day continue from it" without opening the database. The live views are still
+`GET /opencode/runs`, `GET /heart/journal` and the `opencode_sessions` table.
+
+## A day on the Mac Mini
+
+What the settings above add up to once everything is on. The example is a weekday on the
+deployment target (`docs/deploy/mac-mini.md` installs it; `docs/service.md` runs it). The
+Heart, Brain, telemetry and OpenCode are already on in `docs/deploy/mac-mini-production.toml`;
+the daily loop is two more switches, both off in that profile:
+
+```toml
+[opencode]
+timezone = "Europe/Madrid"
+
+[opencode.agenda]
+enabled = true
+work_days = ["mon", "tue", "wed", "thu", "fri"]
+work_start = "09:00"
+work_end = "18:00"
+kickoff_prompt = "It is {weekday} {date}. Use the `daily-plan` skill to pick up today's work."
+continue_prompt = "Continue today's work ({weekday} {date}) where you left off."
+handoff_prompt = "The work day ({date}) is ending. Summarize what is done and what is next."
+
+[heart.tick]
+agenda_start = true
+```
+
+Restart the service to apply it. Then, on a normal day:
+
+1. **Before 09:00.** The Heart ticks every 30 seconds and says `idle`; the daily window
+   is closed, so even an `act` would be refused (`outside_window` in the journal). Nothing
+   is spawned by the loop; the one supervised `opencode serve` is already up
+   (`/readyz` `opencode_server: true`).
+2. **09:00 onward.** The window opens and the executor is idle, so the Heart's snapshot
+   reads as work pending. When the Heart answers `act` (the bench fixtures check that it
+   does), every gate is open, and Ansina submits your `kickoff_prompt` as a run with `origin = "agenda"`. The run creates
+   the day's session. On a Tuesday that follows a compacted Monday, it forks Monday's
+   session instead, so yesterday's context carries over.
+3. **While the run works.** `run_active` keeps the Heart from starting a second one. When
+   it ends, the cooldown (`min_gap_minutes`) holds off the next start; after that, an
+   `act` starts `continue_prompt` in the same session. Each of those is a second row in
+   `GET /heart/journal` (`agenda_outcome` `started`, or `gated` with the gate's name).
+4. **The ceiling.** After `max_runs_per_day` runs or `max_run_minutes_per_day` minutes the
+   Heart's `act` is refused (`daily_run_cap` / `daily_minutes_cap`) until tomorrow. A run
+   you submit yourself through `POST /opencode/runs` is counted but never blocked.
+5. **Stepping in.** `POST /opencode/intake/pause` stops any new run, the Heart's included
+   (`intake_paused`); `resume` undoes it. `GET /opencode/runs` shows each run's origin.
+6. **18:00.** The next time no run is active, Ansina sends your `handoff_prompt` into the
+   day's session, compacts it and marks it `compacted`. Any `act` after `work_end` is
+   refused with `outside_window`.
+7. **The next morning** step 2 repeats from the compacted session.
+
+To see the day afterwards: `GET /heart/journal` (the starts and the gates that refused),
+`GET /opencode/runs` (the runs), and the `kind=opencode/` lines in the bucket
+(`origin` on each `submitted`, one `day_close` per day).
 
 ## Config reference
 
-`ansina.example.toml`'s `[opencode]` and `[opencode.permission]` blocks document every
-setting inline, including why `enabled = true` requires `[telemetry] enabled = true`
-and how to pin `required_version_prefix` against a specific OpenCode v2 release (a
-raw-prefix match against the trimmed `--version` output, e.g. `"opencode v2."` —
-never a v1 release, which this project doesn't target and whose own `--version`
-output shape differs, as "Installing it" above explains). Issue #75 adds the keys
-the runner reads: `run_timeout_seconds`/`shutdown_timeout_seconds`
-(the per-run wall-clock cap and its terminate→kill grace window),
-`max_concurrent_runs`/`queue_max_depth` (how many runs may execute at once, and how
-large a backlog of admitted-but-not-yet-running calls is allowed before a further one
-is refused with `OpencodeBusyError`), `max_prompt_chars`/`max_event_bytes`/
-`max_run_output_bytes` (three independent size caps — the request itself, one
-captured JSON line, and the whole run's own output), and `model`/`agent`/
-`auto_approve` (per-run `--model`/`--agent`/`--auto` defaults, overridable per call via
-`RunRequest`). Issue #77 adds the three keys `opencode_runs`' own retention and the
-intake kill switch's boot-time state read from: `max_runs_retained`/
-`run_retention_days` (the identical two-bound sweep shape `[heart.journal]`
-`max_entries`/`retention_days` already use) and `intake_paused_on_boot` (whether
-`OpencodeRunService` starts with intake paused — independent of `enabled` itself).
-`server_port` and `server_startup_timeout_seconds` configure the supervised
-`opencode serve` (see "The supervised `opencode serve`" above), and `runner` (`"cli"`
-or `"http"`) picks the runner (see "The HTTP runner" above).
+`ansina.example.toml`'s `[opencode]`, `[opencode.permission]`, `[opencode.mcp]` and
+`[opencode.agenda]` blocks document every setting inline, including why
+`enabled = true` requires `[telemetry] enabled = true` and how to pin
+`required_version_prefix` against a specific OpenCode v2 release (a raw-prefix match
+against the trimmed `--version` output, e.g. `"opencode v2."`, never a v1 release, which
+this project does not target and whose `--version` output shape differs, as "Installing
+it" above explains).
+
+- **Run limits:** `run_timeout_seconds` / `shutdown_timeout_seconds` (the per-run
+  wall-clock cap and the grace window before a kill), `max_concurrent_runs` /
+  `queue_max_depth` (how many runs execute at once, and how large an admitted backlog is
+  allowed before a further call is refused with `OpencodeBusyError`), and
+  `max_prompt_chars` / `max_event_bytes` / `max_run_output_bytes` (three independent size
+  caps: the request, one captured event, the whole run's output).
+- **Defaults per run:** `model` / `agent` / `auto_approve`, overridable per call via
+  `RunRequest` (`auto_approve` has no effect on the HTTP runner).
+- **Run history and intake:** `max_runs_retained` / `run_retention_days` (the same
+  two-bound sweep `[heart.journal]` uses) and `intake_paused_on_boot` (whether the run
+  service starts with intake paused, independent of `enabled`).
+- **The supervised server:** `server_port` and `server_startup_timeout_seconds` (see "The
+  supervised `opencode serve`" above); `preflight_timeout_seconds` bounds the one
+  `opencode --version` call.
+- **The workspace passthroughs:** `skills_dir`, `agents_md_path`, `[opencode.mcp.<name>]`,
+  `secret_env_names` and `inherit_env_names` (see "The confinement model").
+- **The daily loop:** `timezone`, `[opencode.agenda]` (window, prompts, budget caps) and
+  `[heart.tick] agenda_start`, all documented in the sections above.

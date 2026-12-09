@@ -22,6 +22,13 @@ types the event payload as an opaque string):
   `session.execution.interrupted` (`data.reason`).
 - `POST /api/session/{id}/interrupt` -> `{"interrupted": true}` and the turn then ends
   with `session.execution.interrupted`; `false` when nothing was running.
+- `POST /api/session/{id}/compact` (body `{}`) only *admits* a compaction: it returns
+  at once with an inbox item (`{"data": {"id", "sessionID", "type": "compaction",
+  ...}}`), so `compact()` below learns the result from the session's `compaction`
+  messages (`GET /api/session/{id}/message?type=compaction&order=desc&limit=1`, whose
+  `status` is `running`, then `completed` or `failed`). An empty session has nothing
+  to compact and produces no such message. `POST .../fork` on an empty session is a
+  400 (`empty_session`).
 
 The invariant is the port's (see `ansina.opencode.runner`): once a run is under way
 `run()` never raises — only `asyncio.CancelledError` escapes. A refused connection, a
@@ -51,6 +58,7 @@ from ansina.config.settings import Settings
 from ansina.logging import get_logger
 from ansina.opencode.admission import AdmissionGate, check_prompt_size
 from ansina.opencode.events import (
+    CompactOutcome,
     RunOutcome,
     RunRequest,
     RunStatus,
@@ -69,6 +77,9 @@ _INTERRUPTED = "session.execution.interrupted"
 # SSE has no inherent end, so there is no read timeout: the run's own deadline
 # (`run_timeout_seconds`) bounds the whole exchange.
 _HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
+
+# How often `compact()` re-reads the session's newest compaction message.
+_COMPACT_POLL_SECONDS = 1.0
 
 
 class _RunFailedError(Exception):
@@ -123,6 +134,15 @@ def _execution_error(data: dict[str, Any]) -> str:
     return "opencode run failed"
 
 
+def _compaction_error(message: dict[str, Any]) -> str:
+    error = message.get("error")
+    if isinstance(error, dict):
+        detail = error.get("message") or error.get("type")
+        if detail:
+            return f"opencode compaction failed: {detail}"
+    return "opencode compaction failed"
+
+
 class OpencodeHttpRunner:
     """One `AgentRunner` over `httpx` against the supervised server. Admission control
     is the shared `AdmissionGate`. `auto_approve` has no meaning here: Ansina never
@@ -136,11 +156,13 @@ class OpencodeHttpRunner:
         transport: httpx.AsyncBaseTransport | None = None,
         password: Callable[[], str] = process_password,
         clock: Callable[[], float] = time.monotonic,
+        compact_poll_seconds: float = _COMPACT_POLL_SECONDS,
     ) -> None:
         self._settings = settings
         self._transport = transport
         self._password = password
         self._clock = clock
+        self._compact_poll_seconds = compact_poll_seconds
         self._gate = AdmissionGate(settings.opencode)
 
     async def run(self, request: RunRequest, on_event: OnEvent) -> RunOutcome:
@@ -178,6 +200,66 @@ class OpencodeHttpRunner:
                 if tally.prompt_sent:
                     await self._interrupt(client, tally.session_id)
                 return self._outcome(tally, start, RunStatus.FAILED, str(exc))
+
+    async def compact(self, session_id: str) -> CompactOutcome:
+        """Compacts `session_id` and waits for the compaction to finish, bounded by
+        `run_timeout_seconds` (one model call, so the run's own deadline is the
+        right order of magnitude). Never raises (only `CancelledError`). A cancelled
+        wait leaves the server's compaction running; there is nothing to interrupt
+        that a later turn would not simply wait behind.
+        """
+        opencode = self._settings.opencode
+        async with httpx.AsyncClient(
+            base_url=f"http://{LOOPBACK_HOST}:{opencode.server_port}",
+            auth=httpx.BasicAuth(SERVER_USERNAME, self._password()),
+            transport=self._transport,
+            timeout=_HTTP_TIMEOUT,
+        ) as client:
+            try:
+                async with asyncio.timeout(opencode.run_timeout_seconds):
+                    return await self._compact(client, session_id)
+            except TimeoutError:
+                return CompactOutcome(
+                    False,
+                    "compaction did not finish within opencode.run_timeout_seconds="
+                    f"{opencode.run_timeout_seconds}",
+                )
+            except (httpx.HTTPError, OSError, ValueError, _RunFailedError) as exc:
+                logger.warning("opencode compaction failed", extra={"error": str(exc)})
+                return CompactOutcome(False, str(exc))
+
+    async def _compact(
+        self, client: httpx.AsyncClient, session_id: str
+    ) -> CompactOutcome:
+        """Admit the compaction, then poll until a compaction message newer than the
+        one that existed before it settles (`completed` / `failed`).
+        """
+        previous = await self._newest_compaction(client, session_id)
+        admitted = await client.post(f"/api/session/{session_id}/compact", json={})
+        admitted.raise_for_status()
+        while True:
+            newest = await self._newest_compaction(client, session_id)
+            if newest is not None and newest.get("id") != (previous or {}).get("id"):
+                status = newest.get("status")
+                if status == "completed":
+                    return CompactOutcome(True)
+                if status == "failed":
+                    return CompactOutcome(False, _compaction_error(newest))
+            await asyncio.sleep(self._compact_poll_seconds)
+
+    async def _newest_compaction(
+        self, client: httpx.AsyncClient, session_id: str
+    ) -> dict[str, Any] | None:
+        response = await client.get(
+            f"/api/session/{session_id}/message",
+            params={"type": "compaction", "order": "desc", "limit": 1},
+        )
+        response.raise_for_status()
+        messages = _json_object(response).get("data")
+        if not isinstance(messages, list) or not messages:
+            return None
+        newest = messages[0]
+        return newest if isinstance(newest, dict) else None
 
     def _outcome(
         self,

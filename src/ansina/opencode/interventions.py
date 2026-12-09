@@ -22,23 +22,18 @@ human or route already submitted once, not new text) or a fixed, code-generated
 constant (`NUDGE`'s own continuation — see `_NUDGE_CONTINUATION_PROMPT`). Neither
 function accepts a free-text parameter.
 
-`OpencodeAction.COMPACT` exists in the closed enum and has a real dispatch branch in
-`apply_intervention()` (ships the verified `UNSUPPORTED` outcome). Verified for real
-against an installed OpenCode v2.1.4 binary at implementation time: a compact entry
-point does exist — `POST /api/session/{id}/compact` ("Compact session," confirmed
-via the real `/openapi.json` the binary's own `opencode serve` exposes) — but there
-is no CLI subcommand or flag for it anywhere (`opencode --help` and every
-subcommand's own `--help` were checked directly; `opencode session --help` lists
-`list`/`delete`/`export`/`import` only). `apply_intervention()`'s `COMPACT` branch is
-therefore was unreachable from the one-shot `opencode run` subprocess model that
-existed when this was written. The HTTP runner (issue #89) talks to the server that
-exposes the endpoint, but nothing wires `COMPACT` to it yet, so it stays an
-`unsupported` no-op, and this issue does not build it.
-`DeterministicInterventionPolicy` never *selects* `COMPACT` either way:
-no existing `OpencodeStateProbe` signal reports context-pressure today, and inventing
-one ahead of a real signal would be exactly the kind of unverified assumption this
-codebase's "verify, don't assume" discipline (the Vector-0.45.x pin, the v1-vs-v2
-`--version` shape finding, the capture-only `RunEventType` lookup table in
+`OpencodeAction.COMPACT` is real (issue #101): `apply_intervention()` compacts the
+named run's session through `AgentRunner.compact()`, which on the HTTP runner is
+OpenCode's `POST /api/session/{id}/compact` followed by a wait for the session's
+compaction message to settle. It reports `applied`, or `error` with the reason; a run
+that has no recorded session is `declined`. It acts on the session as it is, never
+marking a daily session `compacted` (only the end-of-day step,
+`ansina.opencode.end_of_day`, does that, because only it also ends the day).
+`DeterministicInterventionPolicy` still never *selects* `COMPACT`: no existing
+`OpencodeStateProbe` signal reports context pressure, and inventing one ahead of a
+real signal would be exactly the kind of unverified assumption this codebase's
+"verify, don't assume" discipline (the Vector-0.45.x pin, the v1-vs-v2 `--version`
+shape finding, the capture-only `RunEventType` lookup table in
 `ansina.opencode.events`) already refuses elsewhere. A later, bench-gated issue
 (#15, "Heart as structured extractor") is the named path to a model-chosen policy
 that might pick a real signal for this rung.

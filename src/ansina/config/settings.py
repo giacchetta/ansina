@@ -21,8 +21,10 @@ import tomllib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
+from datetime import time
 from pathlib import Path
 from typing import Any, Literal, get_args
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     BaseModel,
@@ -231,6 +233,15 @@ class TickSettings(BaseModel):
     # that bounds all five actions together, so the escalate fallback can never
     # itself become the feedback loop this ceiling exists to prevent.
     opencode_max_interventions_per_hour: int = Field(default=6, ge=1)
+
+    # Issue #99: the Heart's gated start of the day's work
+    # (`heart.tick.agenda_start_handler.AgendaStartHandler`). Inside deterministic
+    # gates (work window, intake, no active run, cooldown, daily caps) an `act` decision
+    # means "start work now"; the Heart never chooses the prompt, the session or the
+    # time. Needs `[opencode.agenda] enabled` too and is a no-op without it, and
+    # `False` (the default) leaves the exact pre-#99 handler graph and snapshot
+    # sources, the same verified-no-op discipline as `opencode_interventions`.
+    agenda_start: bool = False
 
 
 class JournalSettings(BaseModel):
@@ -1188,6 +1199,153 @@ class OpencodeMcpServerSettings(BaseModel):
         return self
 
 
+Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+# Index == `datetime.date.weekday()`; English names are fixed here (never
+# `strftime`) so `{weekday}` does not depend on the host locale.
+AGENDA_WEEKDAYS: tuple[Weekday, ...] = get_args(Weekday)
+AGENDA_WEEKDAY_NAMES = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+# The only two placeholders a prompt template may contain. Anything else with a
+# brace in it is a load error, so a typo (`{dat}`) can never ship.
+AGENDA_DATE_PLACEHOLDER = "{date}"
+AGENDA_WEEKDAY_PLACEHOLDER = "{weekday}"
+# Appended to a day's kickoff prompt when the previous day left no compacted session to
+# fork (its handoff or compaction failed, or it was never closed). Fixed text, never
+# model-authored; defined here so the load-time length check can count it.
+AGENDA_NO_SUMMARY_NOTE = (
+    "Note: there is no summary of the previous working day (its end-of-day handoff "
+    "did not complete), so this session starts without that context."
+)
+_AGENDA_CLOCK = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def render_agenda_template(template: str, *, date: str, weekday: str) -> str:
+    """Substitute the two agenda placeholders. Plain text replacement (not
+    `str.format`), so the operator's text is otherwise carried over untouched.
+    """
+    return template.replace(AGENDA_DATE_PLACEHOLDER, date).replace(
+        AGENDA_WEEKDAY_PLACEHOLDER, weekday
+    )
+
+
+def _agenda_stray_braces(template: str) -> bool:
+    """True when `template` has a brace that is not part of an exact placeholder."""
+    leftover = render_agenda_template(template, date="", weekday="")
+    return "{" in leftover or "}" in leftover
+
+
+def _agenda_worst_case_length(template: str) -> int:
+    """Longest `template` can render: a `YYYY-MM-DD` date and the longest weekday."""
+    return len(
+        render_agenda_template(
+            template,
+            date="0000-00-00",
+            weekday=max(AGENDA_WEEKDAY_NAMES, key=len),
+        )
+    )
+
+
+class OpencodeAgendaSettings(BaseModel):
+    """`[opencode.agenda]` — the operator's work window and prompt templates for
+    the daily autonomy loop (M12). **Configuration only**: nothing here starts a
+    run; `ansina.opencode.agenda` turns it into `in_work_window` and rendered
+    prompts, and the Heart's gated start (`[heart.tick] agenda_start`,
+    `heart.tick.agenda_start_handler`) is what decides when to start.
+
+    `enabled = False` (the default) is the usual no-op shape: nothing is required
+    and no prompt is validated for being non-empty. The window is evaluated in
+    `[opencode] timezone`, the same zone that defines the daily session's day.
+
+    The three prompts are plain operator text, never altered by a model; Ansina has
+    no knowledge of what skill or tool they name. Exactly two placeholders exist,
+    `{date}` (`YYYY-MM-DD`) and `{weekday}` (e.g. `Monday`); any other brace is a
+    load error (there is no escape, so literal braces cannot appear). Each prompt
+    is checked against `[opencode] max_prompt_chars` in `OpencodeSettings`, which
+    is the model that can see both.
+
+    `max_runs_per_day`, `max_run_minutes_per_day` and `min_gap_minutes` are the
+    deterministic daily budget (`ansina.opencode.budget.AgendaBudget`): how many runs
+    may have started today, how many wall-clock minutes they may have used, and the
+    cooldown between a run ending and the next Heart-started one. They gate
+    Heart-started runs only and are plain configuration here.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    work_days: tuple[Weekday, ...] = Field(
+        default=("mon", "tue", "wed", "thu", "fri"), min_length=1
+    )
+    work_start: time = time(9, 0)
+    work_end: time = time(18, 0)
+    # Sent when the day's session is created (kickoff), on every later start that
+    # day (continue), and by the end-of-day handoff run (handoff).
+    kickoff_prompt: str = ""
+    continue_prompt: str = ""
+    handoff_prompt: str = ""
+    # The hard daily ceiling on Heart-started runs (`ansina.opencode.budget`). Runs
+    # of every origin are counted against it; only a Heart-started run is refused.
+    max_runs_per_day: int = Field(default=6, gt=0)
+    max_run_minutes_per_day: int = Field(default=240, gt=0)
+    min_gap_minutes: int = Field(default=15, ge=0)
+
+    @field_validator("work_start", "work_end", mode="before")
+    @classmethod
+    def _parse_clock(cls, value: object) -> object:
+        """Strict 24-hour `"HH:MM"` text; pydantic's own time parsing would also
+        accept a bare integer as seconds past midnight.
+        """
+        if isinstance(value, time):
+            return value
+        match = _AGENDA_CLOCK.match(value) if isinstance(value, str) else None
+        if match is None:
+            raise ValueError(
+                f'must be a 24-hour "HH:MM" time such as "09:00" — got {value!r}'
+            )
+        return time(int(match.group(1)), int(match.group(2)))
+
+    @field_validator("kickoff_prompt", "continue_prompt", "handoff_prompt")
+    @classmethod
+    def _validate_placeholders(cls, value: str) -> str:
+        if _agenda_stray_braces(value):
+            raise ValueError(
+                "may only use the placeholders {date} and {weekday}; any other "
+                "'{' or '}' is refused so a typo cannot ship"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_window_and_prompts(self) -> OpencodeAgendaSettings:
+        """`start < end` (a window never wraps midnight) and, when enabled, every
+        prompt carries something to send.
+        """
+        problems: list[str] = []
+        if self.work_start >= self.work_end:
+            problems.append(
+                "opencode.agenda.work_start: must be earlier than "
+                "opencode.agenda.work_end (got "
+                f"{self.work_start:%H:%M} and {self.work_end:%H:%M}); a window "
+                "cannot cross midnight"
+            )
+        if self.enabled:
+            for name in ("kickoff_prompt", "continue_prompt", "handoff_prompt"):
+                if not getattr(self, name).strip():
+                    problems.append(
+                        f"opencode.agenda.{name}: must not be empty when "
+                        "opencode.agenda.enabled is true"
+                    )
+        if problems:
+            raise ConfigError(_render_report(problems))
+        return self
+
+
 class OpencodeSettings(BaseModel):
     """`[opencode]` — the confined OpenCode workspace/config/env foundation for
     M9's "Hands" executor, consumed by issue #74's `ansina.opencode`.
@@ -1380,6 +1538,56 @@ class OpencodeSettings(BaseModel):
     # backoff). Its shutdown grace window is `shutdown_timeout_seconds` above.
     server_port: int = Field(default=4096, ge=1024, le=65535)
     server_startup_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    # Issue #96: the IANA zone (e.g. "Europe/Madrid") that defines a "day" for
+    # the daily OpenCode session — midnight in this zone starts a new session.
+    # `""` (the default) means the host's own local zone.
+    timezone: str = ""
+
+    @property
+    def zone(self) -> ZoneInfo | None:
+        """`timezone` resolved to a `ZoneInfo`; `None` means the host's zone."""
+        return ZoneInfo(self.timezone) if self.timezone else None
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        if not value:
+            return value
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise ValueError(
+                f"opencode.timezone must be an IANA zone name such as "
+                f"'Europe/Madrid' (or empty for the host's zone) — got {value!r}"
+            ) from exc
+        return value
+
+    agenda: OpencodeAgendaSettings = Field(default_factory=OpencodeAgendaSettings)
+
+    @model_validator(mode="after")
+    def _validate_agenda_prompts_fit(self) -> OpencodeSettings:
+        """Each agenda prompt is a run prompt, so its longest rendering must fit
+        `max_prompt_chars` (or the run would be refused at admission, every day).
+        """
+        problems = [
+            f"opencode.agenda.{name}: renders to up to {length} characters, over "
+            f"opencode.max_prompt_chars ({self.max_prompt_chars})"
+            for name, extra in (
+                # An enabled agenda's kickoff may carry the "no summary" note on top.
+                (
+                    "kickoff_prompt",
+                    len(AGENDA_NO_SUMMARY_NOTE) + 2 if self.agenda.enabled else 0,
+                ),
+                ("continue_prompt", 0),
+                ("handoff_prompt", 0),
+            )
+            if (length := _agenda_worst_case_length(getattr(self.agenda, name)) + extra)
+            > self.max_prompt_chars
+        ]
+        if problems:
+            raise ConfigError(_render_report(problems))
+        return self
 
     @model_validator(mode="after")
     def _validate_run_limits(self) -> OpencodeSettings:

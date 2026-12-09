@@ -230,6 +230,22 @@ remote-opencode-mcp-tail: ## Tail the current/last remote MCP smoke run's log
 remote-opencode-mcp-attach: ## Attach to the live MCP smoke tmux session on the remote host (interactive)
 	scripts/remote-opencode-mcp.sh attach
 
+# `make opencode-github-mcp-smoke` (issue #109) is the real-server, real-token check of
+# the GitHub MCP server behind the host's own `[opencode.mcp.github]`: connected via
+# `GET /api/mcp`, a real run calls the read-only `get_file_contents`, the token is
+# absent from telemetry/logs/SQLite, and it cannot read a private repo outside its
+# grant. Needs `opencode`, `github-mcp-server`, a model + its key, the token and the
+# `ANSINA_SMOKE_GITHUB_*` repos in the env file (see the script header), so it stays
+# out of `check`/`check-all`. The remote form reuses the MCP smoke's worktree driver
+# (and its `-tail`/`-attach` targets).
+.PHONY: opencode-github-mcp-smoke
+opencode-github-mcp-smoke: ## Real-server check of [opencode.mcp.github]: connected, read-only call, no token leak, denied repo refused (requires opencode, github-mcp-server, a model + keys)
+	scripts/opencode-github-mcp-smoke.sh
+
+.PHONY: remote-opencode-github-mcp
+remote-opencode-github-mcp: ## [Remote host] Run the real GitHub MCP smoke from a throwaway worktree of the pushed branch (see .envrc)
+	ANSINA_MCP_SMOKE_SCRIPT=opencode-github-mcp-smoke.sh scripts/remote-opencode-mcp.sh run $(ARGS)
+
 # `make opencode-denylist-smoke` is the real-model check for `[opencode.permission]
 # bash = "denylist"` (issue #95): allowed commands (make/uv/git) must run, floor-denied
 # ones (sudo/ssh) must be refused with a visible denial. Needs `opencode`, a reachable

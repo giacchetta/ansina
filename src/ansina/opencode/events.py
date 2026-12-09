@@ -91,6 +91,7 @@ class RunEvent:
     raw_type: str
     payload: str
     sequence: int
+    session_id: str | None = None
 
 
 class RunStatus(StrEnum):
@@ -120,6 +121,16 @@ class RunOutcome:
     events_skipped: int
     duration_seconds: float
     truncated: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompactOutcome:
+    """The terminal result of `AgentRunner.compact()` — never an exception. `error`
+    is a human-readable reason, set whenever `compacted` is `False`.
+    """
+
+    compacted: bool
     error: str | None = None
 
 
@@ -218,6 +229,17 @@ def tally(event: RunEvent) -> tuple[int, int]:
     return int(called), int(denied)
 
 
+def _session_id_of(parsed: dict[str, object]) -> str | None:
+    """The OpenCode session a server event belongs to: `data.sessionID`, the field
+    `OpencodeHttpRunner` itself filters on (pinned by `sse_*.txt`). Read from the
+    untruncated parse, so a long payload never loses it. Anything that is not a
+    non-empty string, and any line without a `data` object, is `None`.
+    """
+    data = parsed.get("data")
+    candidate = data.get("sessionID") if isinstance(data, dict) else None
+    return candidate if isinstance(candidate, str) and candidate else None
+
+
 def parse_run_event(
     line: str, *, max_event_bytes: int, sequence: int
 ) -> RunEvent | None:
@@ -257,4 +279,5 @@ def parse_run_event(
         raw_type=redacted_raw_type,
         payload=payload,
         sequence=sequence,
+        session_id=_session_id_of(parsed),
     )

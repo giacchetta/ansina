@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
-from ansina.opencode.events import RunEvent, RunOutcome, RunRequest
+from ansina.opencode.events import CompactOutcome, RunEvent, RunOutcome, RunRequest
 
 OnEvent = Callable[[RunEvent], None]
 
@@ -47,5 +47,14 @@ class AgentRunner(Protocol):
         classified line, as each line arrives — never batched until exit,
         and never called from any thread other than the one `run()` itself
         is running on.
+        """
+        ...
+
+    async def compact(self, session_id: str) -> CompactOutcome:
+        """Compacts `session_id`'s history and waits for the result (issue #101).
+        Resolves to a `CompactOutcome` for every failure (a refused connection, a
+        non-2xx answer, a failed or timed-out compaction); only
+        `asyncio.CancelledError` escapes. Takes no admission slot: it is one
+        bounded model call, not a run.
         """
         ...

@@ -21,8 +21,14 @@ runtime, confined to this package only.
 """
 
 from ansina.opencode.config import render_opencode_config
+from ansina.opencode.end_of_day import (
+    DayCloser,
+    DayCloserFactory,
+    build_day_closer,
+)
 from ansina.opencode.env import build_opencode_env
 from ansina.opencode.events import (
+    CompactOutcome,
     RunEvent,
     RunEventType,
     RunOutcome,
@@ -85,6 +91,9 @@ from ansina.opencode.workspace import ensure_workspace, isolated_home
 # `TYPE_CHECKING`).
 __all__ = [
     "AgentRunner",
+    "CompactOutcome",
+    "DayCloser",
+    "DayCloserFactory",
     "OpencodeAction",
     "OpencodeHttpRunner",
     "OpencodeRun",
@@ -101,6 +110,7 @@ __all__ = [
     "RunRequest",
     "RunStatus",
     "RunningRunSnapshot",
+    "build_day_closer",
     "build_nudge_request",
     "build_opencode_env",
     "build_opencode_run_service",

@@ -18,6 +18,7 @@ def _report(
     latency_p95_seconds: float = 1.0,
     commit: str | None = "abc1234",
     branch: str | None = "m6-heartbeat",
+    recall_by_tag: dict[str, float] | None = None,
     results: tuple[FixtureResult, ...] | None = None,
 ) -> BenchReport:
     if results is None:
@@ -54,8 +55,12 @@ def _report(
         class_counts=MappingProxyType(
             {TickDecision.IDLE: 8, TickDecision.ACT: 8, TickDecision.ESCALATE: 8}
         ),
-        recall_by_tag=MappingProxyType({"obviously_idle": 1.0}),
-        tag_counts=MappingProxyType({"obviously_idle": 1}),
+        recall_by_tag=MappingProxyType(
+            recall_by_tag if recall_by_tag is not None else {"obviously_idle": 1.0}
+        ),
+        tag_counts=MappingProxyType(
+            {tag: 1 for tag in (recall_by_tag or {"obviously_idle": 1.0})}
+        ),
         parse_fallback_rate=parse_fallback_rate,
         false_act_or_escalate_on_obvious_idle=false_act_or_escalate_on_obvious_idle,
         latency_p50_seconds=0.5,
@@ -96,6 +101,30 @@ def test_gate_fails_on_nonzero_parse_fallback_rate() -> None:
 
     assert result.passed is False
     assert result.checks["zero parse-fallback rate"] is False
+
+
+def test_gate_has_no_agenda_clause_when_the_run_has_no_agenda_fixtures() -> None:
+    result = gate_result(_report(), interval_seconds=30.0)
+
+    assert "accuracy >= 0.90 on agenda-tagged fixtures" not in result.checks
+
+
+def test_gate_passes_the_agenda_clause_at_exactly_ninety_percent() -> None:
+    result = gate_result(_report(recall_by_tag={"agenda": 0.9}), interval_seconds=30.0)
+
+    assert result.checks["accuracy >= 0.90 on agenda-tagged fixtures"] is True
+    assert result.passed is True
+
+
+def test_gate_fails_on_low_accuracy_on_the_agenda_tagged_fixtures() -> None:
+    # Whole-run accuracy is fine; only the agenda subset is below the bar.
+    result = gate_result(
+        _report(accuracy=0.95, recall_by_tag={"agenda": 0.75}), interval_seconds=30.0
+    )
+
+    assert result.checks["accuracy >= 0.90"] is True
+    assert result.checks["accuracy >= 0.90 on agenda-tagged fixtures"] is False
+    assert result.passed is False
 
 
 def test_gate_fails_when_p95_latency_exceeds_20_percent_of_the_interval() -> None:

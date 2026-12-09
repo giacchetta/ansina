@@ -8,11 +8,13 @@ from fastapi.testclient import TestClient
 
 from ansina.auth.clock import iso
 from ansina.heart.journal import (
+    AgendaStartStatus,
     BrainEscalationStatus,
     HeartJournalRepository,
     OpencodeInterventionStatus,
 )
 from ansina.heart.tick.decision import TickDecision
+from ansina.opencode.agenda_gates import StartGate
 from ansina.opencode.interventions import OpencodeAction
 
 _NOW = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -127,6 +129,33 @@ def test_get_journal_entry_shape(app: FastAPI, client: TestClient) -> None:
     assert entry["opencode_action"] is None
     assert entry["opencode_outcome"] is None
     assert entry["opencode_detail"] == ""
+    # Issue #99: nor is it a gated Heart start.
+    assert entry["agenda_outcome"] is None
+    assert entry["agenda_gate"] is None
+
+
+def test_get_journal_entry_shape_with_an_agenda_start(
+    app: FastAPI, client: TestClient
+) -> None:
+    """Issue #99's two new fields — the second row `AgendaStartHandler` appends."""
+    repository = HeartJournalRepository(app.state.db)
+    repository.append(
+        created_at=iso(_NOW),
+        tick_number=5,
+        decision=TickDecision.ACT,
+        note="",
+        prompt_tokens=42,
+        duration_seconds=0.0,
+        max_entries=100,
+        retention_days=30,
+        agenda_outcome=AgendaStartStatus.GATED,
+        agenda_gate=StartGate.DAILY_RUN_CAP,
+    )
+
+    entry = client.get("/heart/journal").json()["entries"][0]
+
+    assert entry["agenda_outcome"] == "gated"
+    assert entry["agenda_gate"] == "daily_run_cap"
 
 
 def test_get_journal_entry_shape_with_a_brain_outcome(

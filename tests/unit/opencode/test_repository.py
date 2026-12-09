@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import sqlite3
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from ansina.auth.clock import iso
-from ansina.opencode.repository import OpencodeRunRepository
+from ansina.opencode.repository import (
+    OpencodeRunOrigin,
+    OpencodeRunRepository,
+    RunTiming,
+)
 from ansina.storage.database import Database
 
 _NOW = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -36,6 +41,51 @@ def test_create_returns_a_queued_row(db: Database) -> None:
     assert run.duration_seconds is None
     assert run.retry_of is None
     assert run.intervention_count == 0
+    assert run.origin is OpencodeRunOrigin.MANUAL
+
+
+def test_create_persists_the_origin(db: Database) -> None:
+    repository = OpencodeRunRepository(db)
+
+    run = repository.create(
+        created_at=iso(_NOW), prompt="start", origin=OpencodeRunOrigin.AGENDA
+    )
+
+    assert run.origin is OpencodeRunOrigin.AGENDA
+    reloaded = repository.get(run.id)
+    assert reloaded is not None
+    assert reloaded.origin is OpencodeRunOrigin.AGENDA
+
+
+def test_origin_column_rejects_an_unknown_value(db: Database) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        db.connection().execute(
+            "INSERT INTO opencode_runs (id, created_at, status, prompt, origin) "
+            "VALUES ('x', 'now', 'queued', 'p', 'bogus')"
+        )
+
+
+def test_last_finished_status_is_none_without_an_ended_run(db: Database) -> None:
+    repository = OpencodeRunRepository(db)
+    repository.create(created_at=iso(_NOW), prompt="still queued")
+
+    assert repository.last_finished_status() is None
+
+
+def test_last_finished_status_is_the_newest_ended_runs_status(db: Database) -> None:
+    repository = OpencodeRunRepository(db)
+    older = repository.create(created_at=iso(_NOW), prompt="older")
+    newer = repository.create(created_at=iso(_NOW), prompt="newer")
+    queued = repository.create(created_at=iso(_NOW), prompt="queued")
+    repository.update_status(
+        newer.id, "failed", completed_at=iso(_NOW + timedelta(minutes=5))
+    )
+    repository.update_status(
+        older.id, "succeeded", completed_at=iso(_NOW + timedelta(minutes=1))
+    )
+
+    assert repository.get(queued.id) is not None
+    assert repository.last_finished_status() == "failed"
 
 
 def test_create_persists_optional_fields(db: Database) -> None:
@@ -477,3 +527,62 @@ def test_increment_intervention_count_works_against_an_already_terminal_run(
 def test_increment_intervention_count_on_an_unknown_id_raises(db: Database) -> None:
     with pytest.raises(AssertionError):
         OpencodeRunRepository(db).increment_intervention_count("does-not-exist")
+
+
+# --- run_timings_between (issue #98) --------------------------------------------------
+
+
+def test_run_timings_between_is_a_half_open_range_of_every_origin(
+    db: Database,
+) -> None:
+    repository = OpencodeRunRepository(db)
+    before = repository.create(created_at="2026-05-04T09:59:59.999Z", prompt="a")
+    first = repository.create(created_at="2026-05-04T10:00:00.000Z", prompt="b")
+    retry = repository.create(
+        created_at="2026-05-04T11:00:00.000Z", prompt="c", retry_of=first.id
+    )
+    repository.create(created_at="2026-05-04T12:00:00.000Z", prompt="d")  # excluded
+    repository.update_status(
+        first.id,
+        "succeeded",
+        started_at="2026-05-04T10:00:01.000Z",
+        completed_at="2026-05-04T10:05:01.000Z",
+        duration_seconds=300.0,
+    )
+
+    timings = repository.run_timings_between(
+        "2026-05-04T10:00:00.000Z", "2026-05-04T12:00:00.000Z"
+    )
+
+    assert before.id not in {first.id, retry.id}
+    assert sorted(timings, key=lambda t: t.created_at) == [
+        RunTiming(
+            created_at="2026-05-04T10:00:00.000Z",
+            status="succeeded",
+            started_at="2026-05-04T10:00:01.000Z",
+            completed_at="2026-05-04T10:05:01.000Z",
+            duration_seconds=300.0,
+        ),
+        RunTiming(
+            created_at="2026-05-04T11:00:00.000Z",
+            status="queued",
+            started_at=None,
+            completed_at=None,
+            duration_seconds=None,
+        ),
+    ]
+
+
+def test_run_timings_between_uses_the_created_at_index(db: Database) -> None:
+    plan = (
+        db.connection()
+        .execute(
+            "EXPLAIN QUERY PLAN SELECT created_at, status, started_at, completed_at, "
+            "duration_seconds FROM opencode_runs "
+            "WHERE created_at >= ? AND created_at < ?",
+            ("a", "b"),
+        )
+        .fetchall()
+    )
+
+    assert any("idx_opencode_runs_created_at" in row["detail"] for row in plan)

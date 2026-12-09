@@ -31,6 +31,8 @@ from ansina.heart.tick.prompts import DEFAULT_PROMPT_VARIANT, DEFAULT_TEMPLATE
 from ansina.heart.tick.snapshot import build_prompt
 
 OBVIOUSLY_IDLE_TAG = "obviously_idle"
+# Issue #100: the fixtures that bench the gated Heart start (`AgendaStateSource`).
+AGENDA_TAG = "agenda"
 
 
 @dataclass(frozen=True, slots=True)

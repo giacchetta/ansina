@@ -3,20 +3,34 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import sqlite3
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from ansina.config.settings import OpencodeSettings, Settings, TelemetrySettings
+from ansina.config.settings import (
+    AGENDA_NO_SUMMARY_NOTE,
+    OpencodeSettings,
+    Settings,
+    TelemetrySettings,
+)
 from ansina.errors import (
     OpencodeBusyError,
     OpencodeIntakePausedError,
     OpencodeRunFailedError,
 )
+from ansina.opencode.daily_session import (
+    DailySessionService,
+    OpencodeSessionRepository,
+)
 from ansina.opencode.events import (
+    CompactOutcome,
     RunEvent,
     RunEventType,
     RunOutcome,
@@ -24,7 +38,7 @@ from ansina.opencode.events import (
     RunStatus,
 )
 from ansina.opencode.interventions import OpencodeAction
-from ansina.opencode.repository import OpencodeRunRepository
+from ansina.opencode.repository import OpencodeRunOrigin, OpencodeRunRepository
 from ansina.opencode.service import OpencodeRunService, build_opencode_run_service
 from ansina.opencode.telemetry import OpencodeTelemetryWriter
 from ansina.storage.database import Database
@@ -87,12 +101,18 @@ class _FakeAgentRunner:
             duration_seconds=0.1,
         )
         self.calls: list[RunRequest] = []
+        self.compact_outcome = CompactOutcome(True)
+        self.compact_calls: list[str] = []
 
     async def run(self, request: RunRequest, on_event: OnEvent) -> RunOutcome:
         self.calls.append(request)
         for event in self.events:
             on_event(event)
         return self.outcome
+
+    async def compact(self, session_id: str) -> CompactOutcome:
+        self.compact_calls.append(session_id)
+        return self.compact_outcome
 
 
 class _HangingAgentRunner:
@@ -204,6 +224,22 @@ async def test_submit_creates_a_queued_row_and_writes_submitted_telemetry(
     lines = _read_lines(tmp_path)
     assert lines[0]["event"] == "submitted"
     assert lines[0]["run_id"] == run.id
+    await service.stop()
+
+
+async def test_submit_records_the_run_origin(db: Database, tmp_path: Path) -> None:
+    service, repository = _service(db, tmp_path, runner=_HangingAgentRunner())
+
+    manual = await service.submit(RunRequest(prompt="by the api"))
+    agenda = await service.submit(
+        RunRequest(prompt="by the heart"), origin=OpencodeRunOrigin.AGENDA
+    )
+
+    assert manual.origin is OpencodeRunOrigin.MANUAL
+    assert agenda.origin is OpencodeRunOrigin.AGENDA
+    stored = repository.get(agenda.id)
+    assert stored is not None
+    assert stored.origin is OpencodeRunOrigin.AGENDA
     await service.stop()
 
 
@@ -736,6 +772,8 @@ async def test_apply_intervention_retry_resubmits_with_retry_of_and_bumps_count(
     retries = [r for r in repository.list_recent(limit=10) if r.retry_of == run.id]
     assert len(retries) == 1
     assert retries[0].prompt == "say hello"
+    assert retries[0].origin is OpencodeRunOrigin.INTERVENTION
+    assert run.origin is OpencodeRunOrigin.MANUAL
     lines = [
         line for line in _read_lines(tmp_path) if line.get("event") == "intervention"
     ]
@@ -758,22 +796,126 @@ async def test_apply_intervention_nudge_resubmits_with_the_fixed_continuation(
     reloaded = repository.get(run.id)
     assert reloaded is not None
     assert reloaded.intervention_count == 1
+    nudges = [r for r in repository.list_recent(limit=10) if r.retry_of == run.id]
+    assert [r.origin for r in nudges] == [OpencodeRunOrigin.INTERVENTION]
     await service.stop()
 
 
-async def test_apply_intervention_compact_is_unsupported(
+async def _finished_run_in_session(
+    service: OpencodeRunService, repository: OpencodeRunRepository
+) -> str:
+    run = await service.submit(RunRequest(prompt="say hello", session_id="ses_1"))
+    await _wait_until(lambda: repository.get(run.id).status == "succeeded")  # type: ignore[union-attr]
+    return run.id
+
+
+async def test_apply_intervention_compact_compacts_the_runs_session(
     db: Database, tmp_path: Path
 ) -> None:
-    service, repository = _service(db, tmp_path, runner=_FakeAgentRunner())
+    runner = _FakeAgentRunner()
+    service, repository = _service(db, tmp_path, runner=runner)
+    run_id = await _finished_run_in_session(service, repository)
+
+    status, detail = await service.apply_intervention(run_id, OpencodeAction.COMPACT)
+
+    assert (status, detail) == ("applied", "compacted session ses_1")
+    assert runner.compact_calls == ["ses_1"]
+    reloaded = repository.get(run_id)
+    assert reloaded is not None
+    assert reloaded.intervention_count == 1
+    interventions = [
+        line for line in _read_lines(tmp_path) if line["event"] == "intervention"
+    ]
+    assert [line["outcome"] for line in interventions] == ["applied"]
+
+
+async def test_apply_intervention_compact_reports_a_failed_compaction(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner()
+    runner.compact_outcome = CompactOutcome(False, "compaction exploded")
+    service, repository = _service(db, tmp_path, runner=runner)
+    run_id = await _finished_run_in_session(service, repository)
+
+    outcome = await service.apply_intervention(run_id, OpencodeAction.COMPACT)
+
+    assert outcome == ("error", "compaction exploded")
+    reloaded = repository.get(run_id)
+    assert reloaded is not None
+    assert reloaded.intervention_count == 1
+
+
+async def test_apply_intervention_compact_names_an_unexplained_failure(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner()
+    runner.compact_outcome = CompactOutcome(False)
+    service, repository = _service(db, tmp_path, runner=runner)
+    run_id = await _finished_run_in_session(service, repository)
+
+    outcome = await service.apply_intervention(run_id, OpencodeAction.COMPACT)
+
+    assert outcome == ("error", "compaction failed")
+
+
+async def test_apply_intervention_compact_declines_a_run_with_no_session(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner()
+    service, repository = _service(db, tmp_path, runner=runner)
     run = await service.submit(RunRequest(prompt="say hello"))
     await _wait_until(lambda: repository.get(run.id).status == "succeeded")  # type: ignore[union-attr]
 
-    status, _detail = await service.apply_intervention(run.id, OpencodeAction.COMPACT)
+    outcome = await service.apply_intervention(run.id, OpencodeAction.COMPACT)
 
-    assert status == "unsupported"
+    assert outcome == ("declined", "run has no session to compact")
+    assert runner.compact_calls == []
     reloaded = repository.get(run.id)
     assert reloaded is not None
-    assert reloaded.intervention_count == 1
+    assert reloaded.intervention_count == 0
+
+
+async def test_compact_session_goes_straight_to_the_runner(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner()
+    runner.compact_outcome = CompactOutcome(False, "nope")
+    service, _ = _service(db, tmp_path, runner=runner)
+
+    assert await service.compact_session("ses_9") == CompactOutcome(False, "nope")
+    assert runner.compact_calls == ["ses_9"]
+
+
+async def test_wait_for_returns_the_terminal_row(db: Database, tmp_path: Path) -> None:
+    service, _ = _service(db, tmp_path, runner=_FakeAgentRunner())
+    run = await service.submit(RunRequest(prompt="say hello"))
+
+    finished = await service.wait_for(run.id)
+
+    assert finished is not None and finished.status == "succeeded"
+    # No task left (already finished) and an unknown id both resolve at once.
+    again = await service.wait_for(run.id)
+    assert again is not None and again.status == "succeeded"
+    assert await service.wait_for("no-such-run") is None
+
+
+async def test_wait_for_does_not_cancel_the_run_when_the_waiter_is_cancelled(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _HangingAgentRunner()
+    service, repository = _service(db, tmp_path, runner=runner)
+    run = await service.submit(RunRequest(prompt="say hello"))
+    await runner.started.wait()
+
+    waiter = asyncio.create_task(service.wait_for(run.id))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await waiter
+
+    current = repository.get(run.id)
+    assert current is not None and current.status == "running"
+    await service.stop()
 
 
 async def test_apply_intervention_pause_intake_pauses_and_bumps_count(
@@ -840,3 +982,411 @@ def test_record_intervention_telemetry_writes_a_line(
     assert lines[-1]["action"] == "pause_intake"
     assert lines[-1]["outcome"] == "applied"
     assert lines[-1]["detail"] == "paused"
+
+
+# --- issue #96: the daily session path ----------------------------------------------
+
+
+def _session_event(session_id: str | None) -> RunEvent:
+    return RunEvent(
+        type=RunEventType.OTHER,
+        raw_type="session.text.ended",
+        payload="{}",
+        sequence=0,
+        session_id=session_id,
+    )
+
+
+class _Clock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def _daily_service(
+    db: Database,
+    tmp_path: Path,
+    *,
+    runner: object,
+    clock: _Clock,
+    timezone: ZoneInfo | None = None,
+) -> tuple[OpencodeRunService, OpencodeSessionRepository]:
+    sessions = OpencodeSessionRepository(db)
+    service = OpencodeRunService(
+        runner=runner,  # type: ignore[arg-type]
+        repository=OpencodeRunRepository(db),
+        telemetry=_telemetry_writer(tmp_path),
+        settings=_opencode_settings(),
+        clock=clock,
+        daily_sessions=DailySessionService(sessions, timezone=timezone, clock=clock),
+    )
+    return service, sessions
+
+
+async def _submit_and_finish(service: OpencodeRunService, prompt: str) -> str:
+    run = await service.submit(RunRequest(prompt=prompt), use_daily_session=True)
+    await _wait_until(
+        lambda: service.repository.get(run.id).status == "succeeded"  # type: ignore[union-attr]
+    )
+    return run.id
+
+
+async def test_two_daily_runs_on_one_day_share_a_session_id(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    await _submit_and_finish(service, "first")
+    clock.now = datetime(2026, 5, 1, 15, 0, tzinfo=UTC)
+    second_id = await _submit_and_finish(service, "second")
+
+    assert runner.calls[0].session_id is None
+    assert runner.calls[1].session_id == "ses_1"
+    assert service.repository.get(second_id).session_id == "ses_1"  # type: ignore[union-attr]
+    stored = sessions.get_for_day("2026-05-01")
+    assert stored is not None and stored.id == "ses_1"
+
+
+async def test_a_daily_run_after_local_midnight_gets_a_new_session(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 2, 3, 59, tzinfo=UTC))  # 23:59 in New York
+    zone = ZoneInfo("America/New_York")
+    service, sessions = _daily_service(
+        db, tmp_path, runner=runner, clock=clock, timezone=zone
+    )
+    await _submit_and_finish(service, "evening")
+
+    clock.now = datetime(2026, 5, 2, 4, 1, tzinfo=UTC)  # 00:01 next local day
+    runner.events = [_session_event("ses_2")]
+    await _submit_and_finish(service, "after midnight")
+
+    assert runner.calls[1].session_id is None
+    first, second = (
+        sessions.get_for_day("2026-05-01"),
+        sessions.get_for_day("2026-05-02"),
+    )
+    assert first is not None and first.id == "ses_1"
+    assert second is not None and second.id == "ses_2"
+
+
+async def test_a_session_is_recorded_only_from_the_first_event_carrying_an_id(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(
+        events=[_session_event(None), _session_event("ses_1"), _session_event("ses_x")]
+    )
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    await _submit_and_finish(service, "go")
+
+    stored = sessions.get_for_day("2026-05-01")
+    assert stored is not None and stored.id == "ses_1"
+
+
+async def test_a_daily_run_whose_events_never_carry_an_id_records_nothing(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event(None)])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    await _submit_and_finish(service, "go")
+
+    assert sessions.get_for_day("2026-05-01") is None
+
+
+async def test_a_run_without_use_daily_session_never_touches_the_table(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    run = await service.submit(RunRequest(prompt="plain"))
+    await _wait_until(
+        lambda: service.repository.get(run.id).status == "succeeded"  # type: ignore[union-attr]
+    )
+
+    assert sessions.get_for_day("2026-05-01") is None
+
+
+async def test_use_daily_session_requires_a_daily_session_service(
+    db: Database, tmp_path: Path
+) -> None:
+    service, _ = _service(db, tmp_path, runner=_FakeAgentRunner())
+
+    with pytest.raises(ValueError, match="DailySessionService"):
+        await service.submit(RunRequest(prompt="x"), use_daily_session=True)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        RunRequest(prompt="x", session_id="ses_9"),
+        RunRequest(prompt="x", continue_last=True),
+    ],
+)
+async def test_use_daily_session_refuses_a_request_that_names_a_session(
+    db: Database, tmp_path: Path, request_: RunRequest
+) -> None:
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, _ = _daily_service(db, tmp_path, runner=_FakeAgentRunner(), clock=clock)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        await service.submit(request_, use_daily_session=True)
+
+
+async def test_a_failed_session_write_is_logged_and_the_run_still_completes(
+    db: Database, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, _ = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    def boom(*_args: object, **_kwargs: object) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    service._daily_sessions.record_created = boom  # type: ignore[union-attr,method-assign]
+    with caplog.at_level(logging.ERROR):
+        run_id = await _submit_and_finish(service, "go")
+
+    assert service.repository.get(run_id).status == "succeeded"  # type: ignore[union-attr]
+    assert any("could not record the session" in r.getMessage() for r in caplog.records)
+
+
+def test_build_opencode_run_service_wires_the_daily_session_service(
+    tmp_path: Path, db: Database
+) -> None:
+    settings = Settings(
+        telemetry=TelemetrySettings(enabled=True),
+        opencode=_opencode_settings(
+            workspace_dir=tmp_path / "workspace", timezone="Europe/Madrid"
+        ),
+    )
+
+    service = build_opencode_run_service(
+        settings,
+        db=db,
+        runner_factory=lambda _settings: _FakeAgentRunner(),
+        telemetry_factory=lambda _settings: _telemetry_writer(tmp_path),
+    )
+
+    assert service is not None
+    assert service._daily_sessions is not None
+
+
+# --- issue #101: a new day forks the compacted session, or starts fresh -------------
+
+
+def _previous_day_session(
+    sessions: OpencodeSessionRepository, *, status: str, session_id: str = "ses_old"
+) -> None:
+    sessions.create(
+        session_id=session_id, day="2026-05-01", created_at="2026-05-01T09:00:00Z"
+    )
+    if status == "compacted":
+        sessions.mark_compacted(session_id, compacted_at="2026-05-01T17:00:00Z")
+    elif status == "closed":
+        sessions.mark_closed(
+            session_id, closed_at="2026-05-01T17:00:00Z", detail="handoff failed"
+        )
+
+
+async def test_a_new_day_forks_the_previous_days_compacted_session(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_new")])
+    clock = _Clock(datetime(2026, 5, 2, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+    _previous_day_session(sessions, status="compacted")
+
+    run_id = await _submit_and_finish(service, "good morning")
+
+    assert runner.calls[0].session_id == "ses_old"
+    assert runner.calls[0].fork is True
+    assert runner.calls[0].prompt == "good morning"
+    today = sessions.get_for_day("2026-05-02")
+    assert today is not None
+    assert (today.id, today.seeded_from, today.status) == (
+        "ses_new",
+        "ses_old",
+        "active",
+    )
+    # The fork's own id is unknown at submit time; recording the parent would make
+    # a nudge of this run continue the compacted parent.
+    assert service.repository.get(run_id).session_id is None  # type: ignore[union-attr]
+    # The parent stays compacted: a restart before the first event must still find it.
+    parent = sessions.get_for_day("2026-05-01")
+    assert parent is not None and parent.status == "compacted"
+
+
+async def test_the_next_run_of_a_forked_day_continues_the_fork(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_new")])
+    clock = _Clock(datetime(2026, 5, 2, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+    _previous_day_session(sessions, status="compacted")
+    await _submit_and_finish(service, "good morning")
+
+    await _submit_and_finish(service, "later")
+
+    assert (runner.calls[1].session_id, runner.calls[1].fork) == ("ses_new", False)
+
+
+@pytest.mark.parametrize("status", ["closed", "active"])
+async def test_a_new_day_after_an_uncompacted_day_starts_fresh_with_a_note(
+    db: Database, tmp_path: Path, status: str
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_new")])
+    clock = _Clock(datetime(2026, 5, 2, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+    _previous_day_session(sessions, status=status)
+
+    await _submit_and_finish(service, "good morning")
+
+    request = runner.calls[0]
+    assert (request.session_id, request.fork) == (None, False)
+    assert request.prompt == f"good morning\n\n{AGENDA_NO_SUMMARY_NOTE}"
+    today = sessions.get_for_day("2026-05-02")
+    assert today is not None and today.seeded_from is None
+
+
+async def test_the_very_first_day_has_no_previous_session_and_no_note(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, _ = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    await _submit_and_finish(service, "good morning")
+
+    assert runner.calls[0].prompt == "good morning"
+
+
+# --- issue #101: what a run's telemetry lines say ---------------------------------
+
+
+def _lines_for(tmp_path: Path, run_id: str) -> list[dict[str, object]]:
+    return [line for line in _read_lines(tmp_path) if line["run_id"] == run_id]
+
+
+async def test_the_submitted_line_says_who_started_the_run(
+    db: Database, tmp_path: Path
+) -> None:
+    service, _ = _service(db, tmp_path, runner=_FakeAgentRunner())
+
+    manual = await service.submit(RunRequest(prompt="a"))
+    agenda = await service.submit(
+        RunRequest(prompt="b"), origin=OpencodeRunOrigin.AGENDA
+    )
+    await service.wait_for(manual.id)
+    await service.wait_for(agenda.id)
+
+    origins = {
+        line["run_id"]: line["origin"]
+        for line in _read_lines(tmp_path)
+        if line["event"] == "submitted"
+    }
+    assert origins == {manual.id: "manual", agenda.id: "agenda"}
+
+
+async def test_a_run_that_creates_its_session_names_it_from_the_first_event_on(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_1")])
+    clock = _Clock(datetime(2026, 5, 1, 9, 0, tzinfo=UTC))
+    service, _ = _daily_service(db, tmp_path, runner=runner, clock=clock)
+
+    run_id = await _submit_and_finish(service, "good morning")
+
+    sessions = [
+        (line["event"], line["session_id"]) for line in _lines_for(tmp_path, run_id)
+    ]
+    assert sessions == [
+        ("submitted", None),  # the session does not exist yet
+        ("started", None),
+        ("run_event", "ses_1"),
+        ("completed", "ses_1"),
+    ]
+
+
+async def test_a_forked_run_links_the_parent_and_the_child_in_its_lines(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _FakeAgentRunner(events=[_session_event("ses_new")])
+    clock = _Clock(datetime(2026, 5, 2, 9, 0, tzinfo=UTC))
+    service, sessions = _daily_service(db, tmp_path, runner=runner, clock=clock)
+    _previous_day_session(sessions, status="compacted")
+
+    run_id = await _submit_and_finish(service, "good morning")
+
+    lines = _lines_for(tmp_path, run_id)
+    assert [(line["event"], line["session_id"]) for line in lines] == [
+        ("submitted", "ses_old"),
+        ("started", "ses_old"),
+        ("run_event", "ses_new"),
+        ("completed", "ses_new"),
+    ]
+    assert lines[0]["fork"] is True and lines[0]["origin"] == "manual"
+
+
+async def test_a_cancelled_run_reports_the_session_it_had_reached(
+    db: Database, tmp_path: Path
+) -> None:
+    service, _ = _service(db, tmp_path, runner=_RunnerThatEmitsThenHangs())
+    run = await service.submit(RunRequest(prompt="x", session_id="ses_1"))
+    await _wait_until(lambda: service.running_runs() != [])
+    await service.cancel(run.id)
+
+    [cancelled] = [
+        line for line in _lines_for(tmp_path, run.id) if line["event"] == "cancelled"
+    ]
+    assert cancelled["session_id"] == "ses_1"
+
+
+def test_record_day_close_passes_through_to_the_writer(
+    db: Database, tmp_path: Path
+) -> None:
+    service, _ = _service(db, tmp_path, runner=_FakeAgentRunner())
+
+    service.record_day_close(
+        "ses_1",
+        day="2026-05-04",
+        outcome="compacted",
+        detail="",
+        handoff_run_id="run-1",
+        compact_seconds=1.5,
+    )
+
+    [line] = _read_lines(tmp_path)
+    assert (line["event"], line["session_id"], line["outcome"]) == (
+        "day_close",
+        "ses_1",
+        "compacted",
+    )
+
+
+def test_record_day_close_is_a_no_op_without_telemetry(db: Database) -> None:
+    service = OpencodeRunService(
+        runner=_FakeAgentRunner(),
+        repository=OpencodeRunRepository(db),
+        telemetry=None,
+        settings=_opencode_settings(),
+    )
+
+    service.record_day_close(
+        "ses_1",
+        day="2026-05-04",
+        outcome="closed",
+        detail="x",
+        handoff_run_id=None,
+        compact_seconds=None,
+    )
