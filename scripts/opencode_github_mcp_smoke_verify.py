@@ -10,8 +10,11 @@ environment the daemon is booted with:
 `preflight` (before anything boots, so a bad token never reaches an agent)
 - `[opencode.mcp.github]` is configured, enabled, and names exactly one `{env:VAR}`;
 - the token is not in the TOML text;
-- the token can see **only** the repos in `ANSINA_SMOKE_GITHUB_ALLOWED_REPOS` (the
-  repos OpenCode works on); a broader token is refused, naming nothing but a count;
+- the token reads every repo in `ANSINA_SMOKE_GITHUB_ALLOWED_REPOS` (the repos
+  OpenCode works on) and is refused on every one in `ANSINA_SMOKE_GITHUB_DENIED_REPOS`,
+  probed directly against GitHub, so a too-broad token never reaches an agent (not by
+  listing `/user/repos`, which for a fine-grained token follows the account's
+  membership, not the token's grant);
 - every denied repo (`ANSINA_SMOKE_GITHUB_DENIED_REPOS`) is private: a public repo is
   readable by every token, so it would prove nothing.
 
@@ -25,7 +28,7 @@ environment the daemon is booted with:
 - over the configured server's own stdio, the same token reads the allowed repo and
   cannot read the denied one (a positive control, so a broken server cannot pass).
 
-Never prints a token value or the name of a repo outside the allow-list.
+Never prints a token value.
 """
 
 from __future__ import annotations
@@ -54,7 +57,6 @@ _POLL_TIMEOUT_SECONDS = 300.0
 _POLL_INTERVAL_SECONDS = 2.0
 _CONNECT_TIMEOUT_SECONDS = 60.0
 _MCP_CALL_TIMEOUT_SECONDS = 60.0
-_MAX_REPO_PAGES = 20
 _ACTIVE_STATUSES = ("queued", "running")
 
 _failures: list[str] = []
@@ -107,32 +109,11 @@ def _configured_server(
     return server, references[0], token
 
 
-def _token_scope_problem(token: str, allowed: set[str]) -> str | None:
-    """`None` when every repo the token can list is in `allowed`."""
-    seen: set[str] = set()
-    for page in range(1, _MAX_REPO_PAGES + 1):
-        response = httpx.get(
-            f"{_GITHUB_API}/user/repos",
-            params={"per_page": 100, "page": page},
-            headers=_github_headers(token),
-            timeout=30.0,
-        )
-        if response.status_code != 200:
-            return f"could not list the token's repos (HTTP {response.status_code})"
-        batch = response.json()
-        if not batch:
-            break
-        seen.update(str(repo["full_name"]).lower() for repo in batch)
-    else:
-        return f"the token lists more than {_MAX_REPO_PAGES * 100} repos"
-    extra = seen - allowed
-    if extra:
-        return (
-            f"the token can access {len(extra)} repo(s) outside "
-            "ANSINA_SMOKE_GITHUB_ALLOWED_REPOS (names withheld); use a token scoped "
-            "to the repos OpenCode works on"
-        )
-    return None
+def _repo_status(repo: str, token: str | None = None) -> int:
+    """GitHub's HTTP status for `GET /repos/<repo>` with (or without) the token."""
+    return httpx.get(
+        f"{_GITHUB_API}/repos/{repo}", headers=_github_headers(token), timeout=30.0
+    ).status_code
 
 
 def _preflight(settings: Settings) -> None:
@@ -150,19 +131,27 @@ def _preflight(settings: Settings) -> None:
         )
     if allowed & set(denied):
         raise SetupError("a denied repo is also in the allowed list")
-    problem = _token_scope_problem(token, allowed)
-    if problem:
-        raise SetupError(problem)
-    for repo in denied:
-        anonymous = httpx.get(
-            f"{_GITHUB_API}/repos/{repo}", headers=_github_headers(), timeout=30.0
-        )
-        if anonymous.status_code == 200:
+    for index, repo in enumerate(sorted(allowed), 1):
+        status = _repo_status(repo, token)
+        if status != 200:
             raise SetupError(
-                "a denied repo is public, so every token can read it; use private "
-                "repos outside the token's grant"
+                f"the token cannot read allowed repo #{index} (HTTP {status})"
             )
-    print("preflight: PASS (token scope, denied repo, config)", file=sys.stderr)
+    for index, repo in enumerate(denied, 1):
+        if _repo_status(repo) == 200:
+            raise SetupError(
+                f"denied repo #{index} is public, so every token can read it; use "
+                "private repos outside the token's grant"
+            )
+        if _repo_status(repo, token) == 200:
+            raise SetupError(
+                f"the token can read denied repo #{index}: it is broader than the "
+                "repos OpenCode works on; use a token scoped to the allowed repos"
+            )
+    print(
+        "preflight: PASS (allowed repos readable, denied repos refused, config)",
+        file=sys.stderr,
+    )
 
 
 def _server_password(port: int) -> str:

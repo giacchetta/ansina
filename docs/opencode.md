@@ -295,8 +295,8 @@ host's own `[opencode.mcp.github]` with the token from `.env`. Besides the token
 env file sets `ANSINA_SMOKE_GITHUB_ALLOWED_REPOS` (comma-separated `owner/name`, every
 repo the token is meant to reach) and `ANSINA_SMOKE_GITHUB_DENIED_REPOS` (comma-separated
 **private** `owner/name` the token is not granted; a public repo is readable by any
-token, so it would prove nothing and is refused). Before anything boots it refuses a token that can
-list any repo outside the allowed list. It then checks that `GET /api/mcp` on the
+token, so it would prove nothing and is refused). Before anything boots it probes GitHub directly
+and refuses a token that cannot read an allowed repo or that can read a denied one. It then checks that `GET /api/mcp` on the
 supervised server shows `github` as `connected`; that a real run calls the read-only
 `get_file_contents` on an allowed repo, succeeds, counts the tool call, has zero
 permission denials, and that an entry name GitHub itself lists for that repo reached

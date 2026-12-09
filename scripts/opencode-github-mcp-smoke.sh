@@ -19,10 +19,10 @@
 #                                      is not granted (a public repo is readable by
 #                                      any token, so it would prove nothing)
 #
-# Before anything boots, the verifier's `preflight` refuses a token that can reach any
-# repo outside the allowed list. Heart, Brain, dev mode and the S3 upload are forced
-# off and the database, spool, workspace and ports are scratch ones, so this never
-# touches a running service.
+# Before anything boots, the verifier's `preflight` refuses a token that cannot read an
+# allowed repo or that can read a denied one. Heart, Brain, dev mode and the S3 upload
+# are forced off and the database, spool, workspace and ports are scratch ones, so this
+# never touches a running service.
 #
 # Needs a real `opencode`, `github-mcp-server`, a model and the network, which neither
 # CI leg has, so it stays out of `check`. `make remote-opencode-github-mcp` runs it on
@@ -79,7 +79,7 @@ export ANSINA_OPENCODE__SERVER_PORT="$OPENCODE_PORT"
 
 VERIFY=("$UV" run python scripts/opencode_github_mcp_smoke_verify.py)
 
-echo "Checking the token's scope and the config before booting anything ..." >&2
+echo "Probing the token against the allowed and denied repos before booting anything ..." >&2
 "${VERIFY[@]}" preflight
 preflight_code=$?
 if [ "$preflight_code" -ne 0 ]; then
