@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,9 +14,13 @@ from ansina.heart.journal import HeartJournalRepository, OpencodeInterventionSta
 from ansina.heart.tick.decision import TickDecision
 from ansina.heart.tick.opencode_intervention_handler import (
     DeterministicInterventionPolicy,
+    EscalationSummary,
+    InterventionDecision,
     OpencodeInterventionHandler,
+    SupervisionSignal,
 )
 from ansina.heart.tick.snapshot import SnapshotItem, TickPrompt
+from ansina.heart.tick.sources.opencode_state import ProgressThresholds
 from ansina.opencode.interventions import OpencodeAction
 from ansina.opencode.repository import OpencodeRun
 from ansina.storage.database import Database
@@ -69,6 +73,10 @@ class _FakeRunningRun:
     id: str
     started_at: str | None
     last_event_at: str | None
+    identical_call_streak: int = 0
+    identical_call_tool: str | None = None
+    tool_failure_times: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    tool_call_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +84,7 @@ class _FakeOutcomeCounts:
     failed: int = 0
     timeout: int = 0
     permission_denied: int = 0
+    no_diff: int = 0
 
 
 class _FakeTarget:
@@ -192,6 +201,7 @@ def _policy(
     max_interventions_per_hour: int = 6,
     stall_seconds: float = 300.0,
     recent_window_minutes: int = 15,
+    compact_min_tool_calls: int = 100,
 ) -> DeterministicInterventionPolicy:
     policy = DeterministicInterventionPolicy(
         max_retries_per_run=max_retries_per_run,
@@ -199,6 +209,8 @@ def _policy(
         max_interventions_per_hour=max_interventions_per_hour,
         stall_seconds=stall_seconds,
         recent_window_minutes=recent_window_minutes,
+        progress=ProgressThresholds(),
+        compact_min_tool_calls=compact_min_tool_calls,
         clock=lambda: _NOW.timestamp(),
     )
     policy.bind(tick_counter or _FakeTickCounter())
@@ -605,4 +617,399 @@ async def test_escalate_to_brain_cancellation_propagates_with_no_journal_row(
     entries = repository.list_recent(limit=10)
     assert all(
         e.opencode_action is not OpencodeAction.ESCALATE_TO_BRAIN for e in entries
+    )
+
+
+# --- issue #104: the progress-signal rungs ---------------------------------------
+
+
+def _live(
+    run_id: str = "run-1",
+    *,
+    streak: int = 0,
+    failures: int = 0,
+    age_seconds: float = 60.0,
+    tool_calls: int = 0,
+) -> _FakeRunningRun:
+    """A healthy running run (recent event), with whichever signals asked for."""
+    return _FakeRunningRun(
+        id=run_id,
+        started_at=iso(_NOW - timedelta(seconds=age_seconds)),
+        last_event_at=iso(_NOW - timedelta(seconds=5)),
+        identical_call_streak=streak,
+        identical_call_tool="read" if streak else None,
+        tool_failure_times=(
+            {"shell": tuple(iso(_NOW - timedelta(seconds=s)) for s in range(failures))}
+            if failures
+            else {}
+        ),
+        tool_call_count=tool_calls,
+    )
+
+
+def _step(
+    policy: DeterministicInterventionPolicy,
+    counter: _FakeTickCounter,
+    target: _FakeTarget,
+    *,
+    ticks: int = 10,
+) -> InterventionDecision | None:
+    """One tick later (`ticks` of them, past the default cooldown), then decide."""
+    counter.ticks_run += ticks
+    return policy.decide(target, now=_NOW)
+
+
+def _supervised_policy(
+    **kwargs: int,
+) -> tuple[DeterministicInterventionPolicy, _FakeTickCounter]:
+    counter = _FakeTickCounter(ticks_run=0)
+    return _policy(tick_counter=counter, **kwargs), counter
+
+
+def test_a_stuck_loop_is_nudged_once_then_escalated_then_left_alone() -> None:
+    policy, counter = _supervised_policy()
+    target = _FakeTarget(running=[_live(streak=6, age_seconds=90)])
+
+    first = _step(policy, counter, target)
+    second = _step(policy, counter, target)
+    third = _step(policy, counter, target)
+
+    assert first is not None and first.action is OpencodeAction.NUDGE
+    assert first.run_id == "run-1"
+    assert first.summary is None
+    assert second is not None and second.action is OpencodeAction.ESCALATE_TO_BRAIN
+    assert second.summary == EscalationSummary(
+        SupervisionSignal.STUCK_LOOP, run_id="run-1", count=6, elapsed_seconds=90.0
+    )
+    assert third is None
+
+
+def test_a_repeated_tool_failure_escalates_once_and_never_retries() -> None:
+    policy, counter = _supervised_policy()
+    target = _FakeTarget(running=[_live(failures=3, age_seconds=30)])
+
+    first = _step(policy, counter, target)
+    second = _step(policy, counter, target)
+
+    assert first is not None and first.action is OpencodeAction.ESCALATE_TO_BRAIN
+    assert first.summary == EscalationSummary(
+        SupervisionSignal.TOOL_FAILURE, run_id="run-1", count=3, elapsed_seconds=30.0
+    )
+    assert second is None
+
+
+def test_an_over_budget_small_run_is_nudged_once_and_never_cancelled() -> None:
+    policy, counter = _supervised_policy(compact_min_tool_calls=100)
+    target = _FakeTarget(running=[_live(age_seconds=700, tool_calls=99)])
+
+    first = _step(policy, counter, target)
+    second = _step(policy, counter, target)
+
+    assert first is not None and first.action is OpencodeAction.NUDGE
+    assert second is None
+
+
+def test_an_over_budget_large_run_is_nudged_then_compacted_once() -> None:
+    policy, counter = _supervised_policy(compact_min_tool_calls=100)
+    target = _FakeTarget(running=[_live(age_seconds=700, tool_calls=100)])
+
+    actions = [
+        decision.action if (decision := _step(policy, counter, target)) else None
+        for _ in range(4)
+    ]
+
+    assert actions == [OpencodeAction.NUDGE, OpencodeAction.COMPACT, None, None]
+
+
+def test_no_diff_is_reported_once_per_rise_with_no_run() -> None:
+    policy, counter = _supervised_policy()
+    counts = _FakeOutcomeCounts(no_diff=2)
+    target = _FakeTarget(outcomes=counts)
+
+    first = _step(policy, counter, target)
+    again = _step(policy, counter, target)
+    target._outcomes = _FakeOutcomeCounts(no_diff=3)
+    risen = _step(policy, counter, target)
+    target._outcomes = _FakeOutcomeCounts(no_diff=0)
+    drained = _step(policy, counter, target)
+    target._outcomes = _FakeOutcomeCounts(no_diff=1)
+    fresh = _step(policy, counter, target)
+
+    assert first is not None and first.action is OpencodeAction.ESCALATE_TO_BRAIN
+    assert first.run_id is None
+    assert first.summary == EscalationSummary(SupervisionSignal.NO_DIFF, count=2)
+    assert again is None
+    assert risen is not None and risen.summary is not None and risen.summary.count == 3
+    assert drained is None
+    assert fresh is not None and fresh.summary is not None and fresh.summary.count == 1
+
+
+def test_no_diff_never_retries() -> None:
+    policy, counter = _supervised_policy()
+    target = _FakeTarget(outcomes=_FakeOutcomeCounts(no_diff=5))
+
+    decision = _step(policy, counter, target)
+
+    assert decision is not None
+    assert decision.action is OpencodeAction.ESCALATE_TO_BRAIN
+
+
+def test_the_less_disruptive_action_wins_when_two_signals_fire() -> None:
+    policy, counter = _supervised_policy()
+    target = _FakeTarget(
+        running=[
+            _live("failing", failures=3),
+            _live("slow", age_seconds=700),
+        ],
+        outcomes=_FakeOutcomeCounts(no_diff=1),
+    )
+
+    order = [_step(policy, counter, target) for _ in range(4)]
+
+    assert [(d.action, d.run_id) if d else None for d in order] == [
+        (OpencodeAction.NUDGE, "slow"),
+        (OpencodeAction.ESCALATE_TO_BRAIN, "failing"),
+        (OpencodeAction.ESCALATE_TO_BRAIN, None),
+        None,
+    ]
+
+
+def test_one_run_with_two_signals_takes_the_nudge_first() -> None:
+    policy, counter = _supervised_policy()
+    target = _FakeTarget(running=[_live(streak=6, failures=3, age_seconds=700)])
+
+    order = [_step(policy, counter, target) for _ in range(4)]
+
+    assert [
+        (d.action, d.summary.signal if d.summary else None) for d in order if d
+    ] == [
+        (OpencodeAction.NUDGE, None),
+        (OpencodeAction.ESCALATE_TO_BRAIN, SupervisionSignal.STUCK_LOOP),
+        (OpencodeAction.ESCALATE_TO_BRAIN, SupervisionSignal.TOOL_FAILURE),
+    ]
+    assert order[3] is None
+
+
+def test_a_retry_candidate_still_outranks_the_progress_signals() -> None:
+    policy, counter = _supervised_policy()
+    target = _FakeTarget(retryable=[_run(run_id="failed-1")], running=[_live(streak=6)])
+
+    decision = _step(policy, counter, target)
+
+    assert decision is not None
+    assert (decision.action, decision.run_id) == (OpencodeAction.RETRY, "failed-1")
+
+
+def test_the_cooldown_spaces_progress_actions() -> None:
+    policy, counter = _supervised_policy(cooldown_ticks=5)
+    target = _FakeTarget(running=[_live(streak=6)])
+
+    first = _step(policy, counter, target, ticks=10)
+    inside = _step(policy, counter, target, ticks=2)
+    after = _step(policy, counter, target, ticks=10)
+
+    assert first is not None and first.action is OpencodeAction.NUDGE
+    assert inside is None
+    assert after is not None and after.action is OpencodeAction.ESCALATE_TO_BRAIN
+
+
+def test_a_run_with_no_started_at_has_no_elapsed_time_in_its_report() -> None:
+    policy, counter = _supervised_policy()
+    run = _FakeRunningRun(
+        "run-1", None, iso(_NOW), identical_call_streak=6, identical_call_tool="read"
+    )
+    target = _FakeTarget(running=[run])
+
+    _step(policy, counter, target)
+    escalated = _step(policy, counter, target)
+
+    assert escalated is not None and escalated.summary is not None
+    assert escalated.summary.elapsed_seconds is None
+
+
+def test_a_finished_run_is_forgotten() -> None:
+    policy, counter = _supervised_policy()
+    target = _FakeTarget(running=[_live(streak=6)])
+    _step(policy, counter, target)
+    assert "run-1" in policy._ledgers
+
+    target._running = []
+    assert _step(policy, counter, target) is None
+
+    assert policy._ledgers == {}
+
+
+def test_the_budgets_stop_a_feedback_loop_in_a_simulated_run() -> None:
+    """Every signal fires on every tick for many runs, for a simulated hour. The ledgers
+    end each run's ladder and the hourly ceiling bounds the rest."""
+    counter = _FakeTickCounter(ticks_run=0)
+    policy = _policy(
+        tick_counter=counter,
+        cooldown_ticks=0,
+        max_interventions_per_hour=6,
+        compact_min_tool_calls=1,
+    )
+    target = _FakeTarget(
+        running=[
+            _live(f"run-{n}", streak=9, failures=4, age_seconds=900, tool_calls=500)
+            for n in range(10)
+        ],
+        outcomes=_FakeOutcomeCounts(no_diff=4),
+    )
+
+    decisions = []
+    for _ in range(600):
+        counter.ticks_run += 1
+        decision = policy.decide(target, now=_NOW)
+        if decision is not None:
+            decisions.append(decision)
+
+    assert len(decisions) == 6  # the hourly ceiling, with the wall clock held still
+    assert [d.action for d in decisions[:3]] == [OpencodeAction.NUDGE] * 3
+
+
+def test_each_run_ladder_ends_on_its_own_without_the_hourly_ceiling() -> None:
+    counter = _FakeTickCounter(ticks_run=0)
+    policy = _policy(
+        tick_counter=counter,
+        cooldown_ticks=0,
+        max_interventions_per_hour=1000,
+        compact_min_tool_calls=1,
+    )
+    target = _FakeTarget(
+        running=[_live("run-1", streak=9, failures=4, age_seconds=900, tool_calls=500)],
+        outcomes=_FakeOutcomeCounts(no_diff=4),
+    )
+
+    decisions = []
+    for _ in range(200):
+        counter.ticks_run += 1
+        decision = policy.decide(target, now=_NOW)
+        if decision is not None:
+            decisions.append(decision)
+
+    # nudge, compact, three escalations (stuck, tool failure, no_diff), then silence.
+    assert [d.action for d in decisions] == [
+        OpencodeAction.NUDGE,
+        OpencodeAction.COMPACT,
+        OpencodeAction.ESCALATE_TO_BRAIN,
+        OpencodeAction.ESCALATE_TO_BRAIN,
+        OpencodeAction.ESCALATE_TO_BRAIN,
+    ]
+
+
+# --- issue #104: the Brain payload is a fixed summary ----------------------------
+
+
+def test_escalation_summary_renders_a_fixed_template() -> None:
+    assert EscalationSummary(
+        SupervisionSignal.STUCK_LOOP, run_id="run-1", count=6, elapsed_seconds=90.4
+    ).render() == (
+        "Ansina OpenCode supervision report. signal=stuck_loop run_id=run-1 "
+        "count=6 elapsed_seconds=90"
+    )
+    assert EscalationSummary(SupervisionSignal.NO_DIFF).render() == (
+        "Ansina OpenCode supervision report. signal=no_diff run_id=n/a "
+        "count=n/a elapsed_seconds=n/a"
+    )
+
+
+async def test_a_progress_nudge_goes_through_apply_intervention(db: Database) -> None:
+    counter = _FakeTickCounter(ticks_run=1)
+    target = _FakeTarget(running=[_live(streak=6)])
+    repository = HeartJournalRepository(db)
+    handler = _handler(target, repository, policy=_policy(tick_counter=counter))
+
+    await handler.handle(
+        TickDecision.ACT, _prompt(), tick_number=1, duration_seconds=0.1
+    )
+
+    assert target.applied_calls == [("run-1", OpencodeAction.NUDGE)]
+
+
+async def test_the_brain_payload_holds_only_the_fixed_fields(db: Database) -> None:
+    counter = _FakeTickCounter(ticks_run=1)
+    policy = _policy(tick_counter=counter, cooldown_ticks=0)
+    target = _FakeTarget(running=[_live(failures=3, age_seconds=30)])
+    repository = HeartJournalRepository(db)
+    brain = _FakeBrainProvider([BrainDone()])
+    handler = _handler(
+        target, repository, policy=policy, brain=brain, escalate_to_brain_enabled=True
+    )
+
+    await handler.handle(
+        TickDecision.ACT,
+        _prompt("SECRET transcript text the model wrote"),
+        tick_number=1,
+        duration_seconds=0.1,
+    )
+
+    assert len(brain.requests) == 1
+    messages = brain.requests[0].messages
+    assert len(messages) == 1
+    assert messages[0].role == "user"
+    assert messages[0].content == (
+        "Ansina OpenCode supervision report. signal=tool_failure run_id=run-1 "
+        "count=3 elapsed_seconds=30"
+    )
+    assert "SECRET" not in messages[0].content
+    assert target.applied_calls == []
+
+
+async def test_the_older_rung_five_escalation_carries_the_fixed_summary_too(
+    db: Database,
+) -> None:
+    counter = _FakeTickCounter(ticks_run=1)
+    policy = _policy(tick_counter=counter, cooldown_ticks=100)
+    target = _FakeTarget(retryable=[_run(run_id="run-1")])
+    repository = HeartJournalRepository(db)
+    brain = _FakeBrainProvider([BrainDone()])
+    handler = _handler(
+        target, repository, policy=policy, brain=brain, escalate_to_brain_enabled=True
+    )
+    await handler.handle(
+        TickDecision.ACT, _prompt(), tick_number=1, duration_seconds=0.1
+    )
+    counter.ticks_run = 2
+
+    await handler.handle(
+        TickDecision.ACT, _prompt("snapshot text"), tick_number=2, duration_seconds=0.1
+    )
+
+    assert [m.content for m in brain.requests[0].messages] == [
+        "Ansina OpenCode supervision report. signal=fault_persists "
+        "run_id=run-1 count=0 elapsed_seconds=n/a"
+    ]
+
+
+async def test_a_decision_without_a_summary_still_sends_a_fixed_one(
+    db: Database,
+) -> None:
+    class _Policy:
+        def decide(self, probe: object, *, now: datetime) -> InterventionDecision:
+            return InterventionDecision(
+                OpencodeAction.ESCALATE_TO_BRAIN, "run-9", reason="custom"
+            )
+
+    brain = _FakeBrainProvider([BrainDone()])
+    handler = OpencodeInterventionHandler(
+        _FakeTarget(),
+        _Policy(),
+        HeartJournalRepository(db),
+        brain=brain,  # type: ignore[arg-type]
+        escalate_to_brain_enabled=True,
+        model="test-model",
+        max_output_tokens=64,
+        max_entries=1000,
+        retention_days=365,
+        clock=lambda: _NOW,
+    )
+
+    await handler.handle(
+        TickDecision.ACT, _prompt(), tick_number=1, duration_seconds=0.1
+    )
+
+    assert brain.requests[0].messages[0].content == (
+        "Ansina OpenCode supervision report. signal=fault_persists "
+        "run_id=run-9 count=n/a elapsed_seconds=n/a"
     )

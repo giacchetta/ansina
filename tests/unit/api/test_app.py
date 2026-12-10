@@ -689,6 +689,7 @@ def test_lifespan_migrates_and_closes_the_database(app: FastAPI) -> None:
             15,
             16,
             17,
+            18,
         ]
 
     # Outside the `with` block, lifespan shutdown has run — the database is closed.

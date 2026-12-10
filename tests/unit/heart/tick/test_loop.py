@@ -29,12 +29,16 @@ from ansina.heart.tick.loop import (
     _next_tick_number,
     build_tick_loop,
 )
-from ansina.heart.tick.opencode_intervention_handler import OpencodeInterventionHandler
+from ansina.heart.tick.opencode_intervention_handler import (
+    DeterministicInterventionPolicy,
+    OpencodeInterventionHandler,
+)
 from ansina.heart.tick.snapshot import TickPrompt
 from ansina.heart.tick.sources.agenda_state import AgendaStateSource
 from ansina.heart.tick.sources.daemon_state import DaemonStateSource
 from ansina.heart.tick.sources.opencode_state import (
     OpencodeStateSource,
+    ProgressThresholds,
     RunningRunState,
 )
 from ansina.heart.tick.sources.recent_journal import RecentJournalSource
@@ -687,6 +691,7 @@ class _FakeOutcomeCounts:
     failed: int = 0
     timeout: int = 0
     permission_denied: int = 0
+    no_diff: int = 0
 
 
 class _FakeOpencodeProbe:
@@ -784,6 +789,10 @@ def test_build_tick_loop_wires_opencode_thresholds_from_settings(
 ) -> None:
     monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_STALL_SECONDS", "123")
     monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_RECENT_WINDOW_MINUTES", "7")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_STUCK_LOOP_REPEATS", "4")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_TOOL_FAILURE_REPEATS", "6")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_TOOL_FAILURE_WINDOW_SECONDS", "45")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_RUN_SOFT_LIMIT_SECONDS", "321")
     heart = _FakeHeart()
     settings = load_settings()
 
@@ -800,6 +809,12 @@ def test_build_tick_loop_wires_opencode_thresholds_from_settings(
     assert isinstance(source, OpencodeStateSource)
     assert source._stall_seconds == 123.0
     assert source._recent_window_minutes == 7
+    assert source._thresholds == ProgressThresholds(
+        stuck_loop_repeats=4,
+        tool_failure_repeats=6,
+        tool_failure_window_seconds=45.0,
+        run_soft_limit_seconds=321.0,
+    )
 
 
 # --- CompositeDecisionHandler (issue #64) -------------------------------------------
@@ -1031,6 +1046,42 @@ def test_build_tick_loop_opencode_interventions_true_composes_the_handler(
         isinstance(handler, OpencodeInterventionHandler)
         for handler in loop._handler._handlers
     )
+
+
+def test_build_tick_loop_wires_the_intervention_policy_from_settings(
+    clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch, db: Database
+) -> None:
+    """The policy judges the progress signals with the very thresholds the state source
+    reports them with, plus its own compaction size."""
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_INTERVENTIONS", "true")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_STUCK_LOOP_REPEATS", "4")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_TOOL_FAILURE_REPEATS", "6")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_TOOL_FAILURE_WINDOW_SECONDS", "45")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_RUN_SOFT_LIMIT_SECONDS", "321")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_COMPACT_MIN_TOOL_CALLS", "42")
+
+    loop = build_tick_loop(
+        load_settings(),
+        _FakeHeart(),
+        db=db,
+        readiness=Readiness(),
+        brain=None,
+        opencode=_FakeOpencodeProbe(),
+    )
+
+    assert isinstance(loop._handler, CompositeDecisionHandler)
+    handler = next(
+        h for h in loop._handler._handlers if isinstance(h, OpencodeInterventionHandler)
+    )
+    policy = handler._policy
+    assert isinstance(policy, DeterministicInterventionPolicy)
+    assert policy.progress == ProgressThresholds(
+        stuck_loop_repeats=4,
+        tool_failure_repeats=6,
+        tool_failure_window_seconds=45.0,
+        run_soft_limit_seconds=321.0,
+    )
+    assert policy.compact_min_tool_calls == 42
 
 
 def test_build_tick_loop_composes_journal_then_opencode_then_fault_injector(

@@ -29,14 +29,11 @@ compaction message to settle. It reports `applied`, or `error` with the reason; 
 that has no recorded session is `declined`. It acts on the session as it is, never
 marking a daily session `compacted` (only the end-of-day step,
 `ansina.opencode.end_of_day`, does that, because only it also ends the day).
-`DeterministicInterventionPolicy` still never *selects* `COMPACT`: no existing
-`OpencodeStateProbe` signal reports context pressure, and inventing one ahead of a
-real signal would be exactly the kind of unverified assumption this codebase's
-"verify, don't assume" discipline (the Vector-0.45.x pin, the v1-vs-v2 `--version`
-shape finding, the capture-only `RunEventType` lookup table in
-`ansina.opencode.events`) already refuses elsewhere. A later, bench-gated issue
-(#15, "Heart as structured extractor") is the named path to a model-chosen policy
-that might pick a real signal for this rung.
+`DeterministicInterventionPolicy` selects `COMPACT` only for a run that is past its
+soft time limit, has already been nudged once, and has made at least
+`[heart.tick] opencode_compact_min_tool_calls` tool calls (issue #104): the run's live
+tool-call count is the one size measure the run service holds, not a measured context
+fill. A model-chosen policy stays rejected (#15).
 """
 
 from __future__ import annotations

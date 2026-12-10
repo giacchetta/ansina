@@ -31,8 +31,8 @@ import asyncio
 import contextlib
 import functools
 import sqlite3
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
@@ -57,6 +57,7 @@ from ansina.opencode.interventions import (
     build_retry_request,
 )
 from ansina.opencode.preflight import build_opencode_service
+from ansina.opencode.progress import RunProgress
 from ansina.opencode.repository import (
     OpencodeRun,
     OpencodeRunOrigin,
@@ -108,18 +109,28 @@ class RunningRunSnapshot:
     id: str
     started_at: str | None
     last_event_at: str | None
+    # Issue #103: the run's own progress (`ansina.opencode.progress.RunProgress`), read
+    # live like `last_event_at`: the current identical-call streak and its tool, and
+    # each tool's recent failure timestamps.
+    identical_call_streak: int = 0
+    identical_call_tool: str | None = None
+    tool_failure_times: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Issue #104: tool calls made so far, the run's live size.
+    tool_call_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class RecentOutcomeCounts:
-    """`failed`/`timeout`/`permission_denied` counts over some recent window —
-    satisfies `heart.tick.sources.opencode_state.OutcomeCounts` structurally, the
-    same reasoning as `RunningRunSnapshot` above.
+    """`failed`/`timeout`/`permission_denied` counts over some recent window, plus
+    `no_diff` (issue #103: Heart-started runs that succeeded having made no `edit`/
+    `write` call) — satisfies `heart.tick.sources.opencode_state.OutcomeCounts`
+    structurally, the same reasoning as `RunningRunSnapshot` above.
     """
 
     failed: int
     timeout: int
     permission_denied: int
+    no_diff: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +192,9 @@ class OpencodeRunService:
         # own terminal transition (`_forget_last_event`) so this never grows
         # unbounded — the same per-run cleanup shape `_forget_task` already uses.
         self._last_event_at: dict[str, str] = {}
+        # Issue #103: each running run's progress state, in memory only and dropped
+        # with `_last_event_at` (`_forget_task`), for the same reason.
+        self._progress: dict[str, RunProgress] = {}
 
     @property
     def repository(self) -> OpencodeRunRepository:
@@ -209,14 +223,27 @@ class OpencodeRunService:
         in-memory `last_event_at` for that run id (`None` if no event has arrived
         yet — `OpencodeStateSource` falls back to `started_at` in that case).
         """
-        return [
-            RunningRunSnapshot(
-                id=run.id,
-                started_at=run.started_at,
-                last_event_at=self._last_event_at.get(run.id),
+        snapshots: list[RunningRunSnapshot] = []
+        for run in self._repository.list_running():
+            progress = self._progress.get(run.id)
+            snapshots.append(
+                RunningRunSnapshot(
+                    id=run.id,
+                    started_at=run.started_at,
+                    last_event_at=self._last_event_at.get(run.id),
+                    identical_call_streak=(
+                        progress.identical_call_streak if progress else 0
+                    ),
+                    identical_call_tool=(
+                        progress.identical_call_tool if progress else None
+                    ),
+                    tool_failure_times=(
+                        progress.tool_failure_times if progress else {}
+                    ),
+                    tool_call_count=progress.tool_calls if progress else 0,
+                )
             )
-            for run in self._repository.list_running()
-        ]
+        return snapshots
 
     def recent_retryable_runs(self, *, since: str) -> list[OpencodeRun]:
         """Issue #79: the read `DeterministicInterventionPolicy` scans for an
@@ -227,11 +254,14 @@ class OpencodeRunService:
         return self._repository.recent_retryable_runs(since)
 
     def recent_outcome_counts(self, *, since: str) -> RecentOutcomeCounts:
-        failed, timeout, permission_denied = self._repository.recent_outcome_counts(
-            since
+        failed, timeout, permission_denied, no_diff = (
+            self._repository.recent_outcome_counts(since)
         )
         return RecentOutcomeCounts(
-            failed=failed, timeout=timeout, permission_denied=permission_denied
+            failed=failed,
+            timeout=timeout,
+            permission_denied=permission_denied,
+            no_diff=no_diff,
         )
 
     @property
@@ -340,7 +370,7 @@ class OpencodeRunService:
         )
         if self._telemetry is not None:
             self._telemetry.record_submitted(
-                run.id, request.session_id, request, origin=origin.value
+                run.id, request.session_id, request, origin=origin.telemetry_value
             )
 
         task = asyncio.create_task(
@@ -412,6 +442,7 @@ class OpencodeRunService:
         # doesn't catch), so this is the one place that's guaranteed to run
         # regardless, the same reasoning `self._tasks.pop` above already relies on.
         self._last_event_at.pop(run_id, None)
+        self._progress.pop(run_id, None)
 
     async def _update_status(
         self,
@@ -426,6 +457,7 @@ class OpencodeRunService:
         parse_error_count: int | None = None,
         tool_call_count: int | None = None,
         permission_denied_count: int | None = None,
+        edit_call_count: int | None = None,
         duration_seconds: float | None = None,
     ) -> OpencodeRun:
         """Offloads `OpencodeRunRepository.update_status()` — explicit, typed
@@ -446,6 +478,7 @@ class OpencodeRunService:
                 parse_error_count=parse_error_count,
                 tool_call_count=tool_call_count,
                 permission_denied_count=permission_denied_count,
+                edit_call_count=edit_call_count,
                 duration_seconds=duration_seconds,
             )
         )
@@ -479,6 +512,7 @@ class OpencodeRunService:
             "tool_call_count": 0,
             "permission_denied_count": 0,
         }
+        progress = self._progress.setdefault(run_id, RunProgress())
         try:
             await self._update_status(run_id, "running", started_at=iso(start))
             if self._telemetry is not None:
@@ -500,7 +534,9 @@ class OpencodeRunService:
                 # child is still producing *anything*, not whether this codebase has
                 # learned to classify it (`ansina.opencode.events`' lookup table
                 # only knows what real captures justified).
-                self._last_event_at[run_id] = iso(self._clock())
+                seen_at = iso(self._clock())
+                self._last_event_at[run_id] = seen_at
+                progress.observe(event, at=seen_at)
                 if self._telemetry is not None:
                     self._telemetry.record_event(run_id, session_id, event)
 
@@ -520,6 +556,7 @@ class OpencodeRunService:
                 event_count=counters["event_count"],
                 tool_call_count=counters["tool_call_count"],
                 permission_denied_count=counters["permission_denied_count"],
+                edit_call_count=progress.edit_calls,
             )
             raise
 
@@ -534,6 +571,7 @@ class OpencodeRunService:
             event_count=counters["event_count"],
             tool_call_count=counters["tool_call_count"],
             permission_denied_count=counters["permission_denied_count"],
+            edit_call_count=progress.edit_calls,
             parse_error_count=outcome.events_skipped,
             duration_seconds=outcome.duration_seconds,
         )

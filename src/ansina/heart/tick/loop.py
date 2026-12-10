@@ -48,7 +48,10 @@ from ansina.heart.tick.snapshot import (
 )
 from ansina.heart.tick.sources.agenda_state import AgendaStateSource
 from ansina.heart.tick.sources.daemon_state import DaemonStateSource, ReadinessRegistry
-from ansina.heart.tick.sources.opencode_state import OpencodeStateSource
+from ansina.heart.tick.sources.opencode_state import (
+    OpencodeStateSource,
+    ProgressThresholds,
+)
 from ansina.heart.tick.sources.recent_journal import RecentJournalSource
 from ansina.logging import get_logger
 from ansina.opencode.agenda import Agenda
@@ -720,8 +723,10 @@ def build_tick_loop(
       itself stays silent in that case (see its own docstring).
     - `OpencodeStateSource` (issue #78) — only when `opencode` is not `None` (the
       executor exists and passed its own preflight): the OpenCode executor's own
-      live state (queued/running counts, stalled runs, recent failures/timeouts/
-      permission-denials, intake-paused). Observe-only, exactly like
+      live state (queued/running counts, stalled runs, progress signals — a stuck
+      loop, a repeated tool failure, a run past its soft budget — recent failures/
+      timeouts/permission-denials/no-edit runs, intake-paused). Observe-only, exactly
+      like
       `DaemonStateSource` was before issue #64 — no decision handler composed for it
       here, that's a later, still-pending issue.
     - `FaultInjector` (issue #72) — only when `settings.heart.tick.fault_injection
@@ -799,6 +804,15 @@ def build_tick_loop(
             max_interventions_per_hour=tick_settings.opencode_max_interventions_per_hour,
             stall_seconds=tick_settings.opencode_stall_seconds,
             recent_window_minutes=tick_settings.opencode_recent_window_minutes,
+            progress=ProgressThresholds(
+                stuck_loop_repeats=tick_settings.opencode_stuck_loop_repeats,
+                tool_failure_repeats=tick_settings.opencode_tool_failure_repeats,
+                tool_failure_window_seconds=(
+                    tick_settings.opencode_tool_failure_window_seconds
+                ),
+                run_soft_limit_seconds=tick_settings.opencode_run_soft_limit_seconds,
+            ),
+            compact_min_tool_calls=tick_settings.opencode_compact_min_tool_calls,
         )
         handlers.append(
             OpencodeInterventionHandler(
@@ -874,6 +888,12 @@ def build_tick_loop(
                 opencode,
                 stall_seconds=tick_settings.opencode_stall_seconds,
                 recent_window_minutes=tick_settings.opencode_recent_window_minutes,
+                stuck_loop_repeats=tick_settings.opencode_stuck_loop_repeats,
+                tool_failure_repeats=tick_settings.opencode_tool_failure_repeats,
+                tool_failure_window_seconds=(
+                    tick_settings.opencode_tool_failure_window_seconds
+                ),
+                run_soft_limit_seconds=tick_settings.opencode_run_soft_limit_seconds,
             )
         )
     if agenda_gates is not None:

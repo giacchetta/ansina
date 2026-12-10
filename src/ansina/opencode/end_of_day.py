@@ -161,7 +161,7 @@ class DayCloser:
                     prompt=self._agenda.handoff(self._clock()),
                     session_id=session.id,
                 ),
-                origin=OpencodeRunOrigin.AGENDA,
+                origin=OpencodeRunOrigin.HANDOFF,
             )
         except OpencodeBusyError:
             return False

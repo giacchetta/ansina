@@ -13,6 +13,7 @@ from ansina.opencode.events import (
     RunOutcome,
     RunRequest,
     RunStatus,
+    ToolFacts,
     _truncate_utf8,
     parse_run_event,
     tally,
@@ -423,3 +424,100 @@ def test_session_id_is_none_when_absent_or_not_a_string(line: str) -> None:
 
     assert event is not None
     assert event.session_id is None
+
+
+# --- issue #103: ToolFacts ------------------------------------------------------------
+
+
+def _tool_events(lines: list[str]) -> list[tuple[str, ToolFacts | None]]:
+    return [(e.raw_type, e.tool) for e in _replay(lines)]
+
+
+def test_the_server_splits_one_call_across_events_and_each_carries_its_part() -> None:
+    session_id = "ses_dc2df8f07ffeSTnE9F4juBbeZt"
+    events = _tool_events(_sse_lines("sse_tool_denied.txt", session_id=session_id))
+    tool_events = [(raw, facts) for raw, facts in events if facts is not None]
+
+    named = [f for raw, f in tool_events if raw == "session.tool.input.started"]
+    called = [f for raw, f in tool_events if raw == "session.tool.called"]
+    failed = [f for raw, f in tool_events if raw == "session.tool.failed"]
+    succeeded = [f for raw, f in tool_events if raw == "session.tool.success"]
+    assert [f.name for f in named] == ["read", "read"]
+    assert all(f.call_id and f.args_hash is None for f in named)
+    assert len(called) == 2 and all(f.name is None and f.args_hash for f in called)
+    # The two reads have different arguments, so their hashes differ.
+    assert called[0].args_hash != called[1].args_hash
+    assert [f.failed for f in failed] == [True]
+    assert [f.failed for f in succeeded] == [False]
+    # Results carry only the call id.
+    assert failed[0].name is None and failed[0].args_hash is None
+
+
+def test_the_cli_carries_everything_on_one_line() -> None:
+    events = _tool_events(_cli_lines("cli_tool_use.jsonl"))
+
+    facts = [f for raw, f in events if raw == "tool_use"]
+    assert [f.name for f in facts if f is not None] == ["read", "shell"]
+    assert all(f is not None and f.call_id and f.args_hash for f in facts)
+    assert not any(f is not None and f.failed for f in facts)
+
+
+def test_a_denied_cli_call_is_a_failed_tool_call() -> None:
+    events = _tool_events(_cli_lines("cli_permission_denied.jsonl"))
+
+    (facts,) = [f for raw, f in events if raw == "tool_use"]
+    assert facts is not None and facts.failed and facts.name == "read"
+
+
+def test_events_that_are_not_tool_events_carry_no_tool_facts() -> None:
+    for raw, facts in _tool_events(_sse_lines("sse_succeeded.txt")):
+        assert facts is None, raw
+
+
+def test_a_tool_call_with_no_arguments_has_no_args_hash() -> None:
+    line = json.dumps({"type": "session.tool.called", "data": {"id": "x"}})
+
+    event = parse_run_event(line, max_event_bytes=1024, sequence=0)
+
+    assert event is not None and event.tool == ToolFacts(call_id="x")
+
+
+def test_tool_facts_survive_a_payload_truncated_below_the_arguments() -> None:
+    """Classification and tool facts come from the untruncated parse, like the type."""
+    line = json.dumps(
+        {
+            "type": "session.tool.called",
+            "data": {"id": "x", "input": {"path": "a" * 500}},
+        }
+    )
+
+    event = parse_run_event(line, max_event_bytes=40, sequence=0)
+
+    assert event is not None
+    assert len(event.payload) <= 40
+    assert event.tool is not None and event.tool.args_hash
+
+
+def test_the_arguments_themselves_are_never_kept() -> None:
+    line = json.dumps(
+        {
+            "type": "session.tool.called",
+            "data": {"id": "x", "input": {"path": "very-secret-path"}},
+        }
+    )
+
+    event = parse_run_event(line, max_event_bytes=65_536, sequence=0)
+
+    assert event is not None and event.tool is not None
+    assert "very-secret-path" not in repr(event.tool)
+
+
+@pytest.mark.parametrize("bad", [None, 7, "", {"x": 1}])
+def test_a_non_string_or_empty_id_and_name_become_none(bad: object) -> None:
+    line = json.dumps(
+        {"type": "session.tool.input.started", "data": {"id": bad, "name": bad}}
+    )
+
+    event = parse_run_event(line, max_event_bytes=1024, sequence=0)
+
+    assert event is not None and event.tool == ToolFacts()

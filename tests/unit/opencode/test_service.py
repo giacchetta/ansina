@@ -36,6 +36,7 @@ from ansina.opencode.events import (
     RunOutcome,
     RunRequest,
     RunStatus,
+    parse_run_event,
 )
 from ansina.opencode.interventions import OpencodeAction
 from ansina.opencode.repository import OpencodeRunOrigin, OpencodeRunRepository
@@ -147,6 +148,46 @@ class _RunnerThatEmitsThenHangs:
         self.started.set()
         await asyncio.Event().wait()
         raise AssertionError("unreachable — only ever cancelled, never finishes")
+
+
+class _RunnerThatEmitsEventsThenHangs:
+    """Emits the given events, then hangs — lets a test read the run's live progress
+    while it is still genuinely `running`."""
+
+    def __init__(self, events: list[RunEvent]) -> None:
+        self.events = events
+        self.started = asyncio.Event()
+
+    async def run(self, request: RunRequest, on_event: OnEvent) -> RunOutcome:
+        for event in self.events:
+            on_event(event)
+        self.started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable — only ever cancelled, never finishes")
+
+
+def _tool_event(raw_type: str, sequence: int, **data: object) -> RunEvent:
+    """A real `RunEvent`, parsed the way the runner parses one."""
+    event = parse_run_event(
+        json.dumps({"type": raw_type, "data": data}),
+        max_event_bytes=65_536,
+        sequence=sequence,
+    )
+    assert event is not None
+    return event
+
+
+def _server_call_events(
+    call_id: str, name: str, arguments: dict[str, object], first_sequence: int
+) -> list[RunEvent]:
+    return [
+        _tool_event(
+            "session.tool.input.started", first_sequence, id=call_id, name=name
+        ),
+        _tool_event(
+            "session.tool.called", first_sequence + 1, id=call_id, input=arguments
+        ),
+    ]
 
 
 class _UncancellableAgentRunner:
@@ -677,6 +718,166 @@ async def test_last_event_at_is_forgotten_once_a_run_reaches_a_terminal_status(
     assert service.running_runs() == []
 
 
+# --- issue #103: per-run progress -----------------------------------------------------
+
+
+async def test_running_runs_reports_a_live_stuck_loop_and_tool_failures(
+    db: Database, tmp_path: Path
+) -> None:
+    events: list[RunEvent] = []
+    for i in range(4):
+        events += _server_call_events(f"c{i}", "read", {"path": "a.txt"}, 2 * i)
+    events.append(
+        _tool_event(
+            "session.tool.failed", 8, id="c3", error={"type": "boom", "message": "x"}
+        )
+    )
+    runner = _RunnerThatEmitsEventsThenHangs(events)
+    service, _repository = _service(db, tmp_path, runner=runner)
+
+    run = await service.submit(RunRequest(prompt="go"))
+    await asyncio.wait_for(runner.started.wait(), timeout=2.0)
+
+    (snapshot,) = service.running_runs()
+
+    assert snapshot.id == run.id
+    assert snapshot.identical_call_streak == 4
+    assert snapshot.tool_call_count == 4
+    assert snapshot.identical_call_tool == "read"
+    assert list(snapshot.tool_failure_times) == ["read"]
+    assert len(snapshot.tool_failure_times["read"]) == 1
+    await service.stop()
+
+
+async def test_a_healthy_run_reports_no_streak_beyond_one(
+    db: Database, tmp_path: Path
+) -> None:
+    events = [
+        event
+        for i, path in enumerate(["a", "b", "c"])
+        for event in _server_call_events(f"c{i}", "read", {"path": path}, 2 * i)
+    ]
+    runner = _RunnerThatEmitsEventsThenHangs(events)
+    service, _repository = _service(db, tmp_path, runner=runner)
+
+    await service.submit(RunRequest(prompt="go"))
+    await asyncio.wait_for(runner.started.wait(), timeout=2.0)
+
+    (snapshot,) = service.running_runs()
+
+    assert snapshot.identical_call_streak == 1
+    assert snapshot.tool_failure_times == {}
+    await service.stop()
+
+
+async def test_a_running_row_with_no_in_memory_progress_reports_defaults(
+    db: Database, tmp_path: Path
+) -> None:
+    """A row can read `running` with no progress object (the window between the
+    status write and the task's first line, or a row this process did not start)."""
+    service, repository = _service(db, tmp_path, runner=_FakeAgentRunner())
+    row = repository.create(created_at="2026-10-28T12:00:00.000Z", prompt="p")
+    repository.update_status(row.id, "running", started_at="2026-10-28T12:00:00.000Z")
+
+    (snapshot,) = service.running_runs()
+
+    assert snapshot.identical_call_streak == 0
+    assert snapshot.tool_call_count == 0
+    assert snapshot.identical_call_tool is None
+    assert snapshot.tool_failure_times == {}
+
+
+async def test_edit_and_write_calls_are_persisted_on_the_run_row(
+    db: Database, tmp_path: Path
+) -> None:
+    events = [
+        *_server_call_events("a", "edit", {"path": "f", "n": 1}, 0),
+        *_server_call_events("b", "write", {"path": "g"}, 2),
+        *_server_call_events("c", "read", {"path": "f"}, 4),
+    ]
+    service, repository = _service(db, tmp_path, runner=_FakeAgentRunner(events=events))
+
+    run = await service.submit(RunRequest(prompt="go"), origin=OpencodeRunOrigin.AGENDA)
+    await _wait_until(lambda: repository.get(run.id).status == "succeeded")  # type: ignore[union-attr]
+
+    final = repository.get(run.id)
+    assert final is not None
+    assert (final.tool_call_count, final.edit_call_count) == (3, 2)
+
+
+async def test_a_cancelled_run_keeps_its_edit_call_count(
+    db: Database, tmp_path: Path
+) -> None:
+    runner = _RunnerThatEmitsEventsThenHangs(
+        _server_call_events("a", "edit", {"path": "f"}, 0)
+    )
+    service, repository = _service(db, tmp_path, runner=runner)
+
+    run = await service.submit(RunRequest(prompt="go"))
+    await asyncio.wait_for(runner.started.wait(), timeout=2.0)
+    await service.cancel(run.id)
+
+    final = repository.get(run.id)
+    assert final is not None
+    assert (final.status, final.edit_call_count) == ("cancelled", 1)
+
+
+async def test_a_run_without_edits_is_counted_as_no_diff_only_for_agenda_runs(
+    db: Database, tmp_path: Path
+) -> None:
+    service, repository = _service(
+        db,
+        tmp_path,
+        runner=_FakeAgentRunner(events=_server_call_events("a", "read", {"p": 1}, 0)),
+    )
+
+    agenda = await service.submit(
+        RunRequest(prompt="go"), origin=OpencodeRunOrigin.AGENDA
+    )
+    await _wait_until(lambda: repository.get(agenda.id).status == "succeeded")  # type: ignore[union-attr]
+    handoff = await service.submit(
+        RunRequest(prompt="go"), origin=OpencodeRunOrigin.HANDOFF
+    )
+    await _wait_until(lambda: repository.get(handoff.id).status == "succeeded")  # type: ignore[union-attr]
+
+    counts = service.recent_outcome_counts(since="2020-01-01T00:00:00.000Z")
+    assert counts.no_diff == 1
+
+
+async def test_progress_is_forgotten_once_a_run_reaches_a_terminal_status(
+    db: Database, tmp_path: Path
+) -> None:
+    service, repository = _service(
+        db,
+        tmp_path,
+        runner=_FakeAgentRunner(events=_server_call_events("a", "read", {"p": 1}, 0)),
+    )
+
+    run = await service.submit(RunRequest(prompt="go"))
+    await _wait_until(lambda: repository.get(run.id).status == "succeeded")  # type: ignore[union-attr]
+    await asyncio.sleep(0)
+
+    assert run.id not in service._progress
+
+
+async def test_a_handoff_run_is_reported_to_telemetry_as_agenda(
+    db: Database, tmp_path: Path
+) -> None:
+    """`submitted.origin` is a documented corpus-contract enum; the handoff is
+    counted as `agenda` there while the table records `handoff`."""
+    service, repository = _service(db, tmp_path, runner=_HangingAgentRunner())
+
+    run = await service.submit(
+        RunRequest(prompt="hand off"), origin=OpencodeRunOrigin.HANDOFF
+    )
+
+    stored = repository.get(run.id)
+    assert stored is not None and stored.origin is OpencodeRunOrigin.HANDOFF
+    (line,) = [ln for ln in _read_lines(tmp_path) if ln["event"] == "submitted"]
+    assert line["origin"] == "agenda"
+    await service.stop()
+
+
 async def test_recent_outcome_counts_delegates_to_the_repository(
     db: Database, tmp_path: Path
 ) -> None:
@@ -684,13 +885,16 @@ async def test_recent_outcome_counts_delegates_to_the_repository(
     since = "2020-01-01T00:00:00.000Z"
 
     counts = service.recent_outcome_counts(since=since)
-    failed, timeout, permission_denied = repository.recent_outcome_counts(since)
-
-    assert (counts.failed, counts.timeout, counts.permission_denied) == (
-        failed,
-        timeout,
-        permission_denied,
+    failed, timeout, permission_denied, no_diff = repository.recent_outcome_counts(
+        since
     )
+
+    assert (
+        counts.failed,
+        counts.timeout,
+        counts.permission_denied,
+        counts.no_diff,
+    ) == (failed, timeout, permission_denied, no_diff)
 
 
 def test_recent_retryable_runs_delegates_to_the_repository(

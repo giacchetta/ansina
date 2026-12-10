@@ -429,6 +429,7 @@ class _Counts:
     failed: int = 0
     timeout: int = 0
     permission_denied: int = 0
+    no_diff: int = 0
 
 
 class _FullTarget(_RecordingTarget):

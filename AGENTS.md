@@ -42,6 +42,7 @@ Current state only. Subsystem depth lives in `docs/agents/`; read the routed doc
 | `src/ansina/heart/` (runtime, tick loop, journal, eval, experiments) | `docs/agents/heart.md` |
 | `src/ansina/brain/` | `docs/agents/brain.md` |
 | `src/ansina/opencode/`, `src/ansina/process/` | `docs/agents/opencode.md` |
+| `src/ansina/opencode/events.py`, `progress.py` (run events, progress signals) | `docs/agents/opencode-events.md` |
 | `src/ansina/telemetry/`, `dev/`, `ml/`, `deploy/`, `logging/` | `docs/agents/telemetry-dev.md` |
 | `tui/` | `docs/agents/tui.md` |
 | `Makefile`, `scripts/`, CI, tests | `docs/agents/tooling.md` |
