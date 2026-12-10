@@ -39,8 +39,10 @@ LiteLLM proxy URL and model ids (`[brain]` and `[opencode]`). Set
 `required_version_prefix` to the exact version you installed to pin it.
 
 The profile turns `[heart]`, `[brain]`, `[telemetry]` (+ `[telemetry.s3]`) and
-`[opencode]` on. `escalate_to_brain` and `opencode_interventions` stay `false`: the
-Heart journals but does not yet call the Brain or drive OpenCode. `[opencode.agenda]`
+`[opencode]` on, and `opencode_interventions` too: the Heart supervises OpenCode with
+nudge, compact, pause intake and escalate, never cancelling a run (budget values are in
+the profile). `escalate_to_brain` stays `false`, so an escalation is journaled as
+declined and the Heart calls no Brain. `[opencode.agenda]`
 and `[heart.tick] agenda_start` (the Heart starting each day's work inside an operator
 work window) are off too; turning them on is covered in
 [`../opencode.md`](../opencode.md) ("A day on the Mac Mini").

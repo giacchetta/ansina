@@ -109,8 +109,12 @@ opencode_stall_seconds = 300.0
 # permission-denied OpenCode runs over.
 opencode_recent_window_minutes = 15
 
-# OpencodeStateSource's progress signals (reported to the Heart; none of them acts on
-# a run). A run repeating the same tool call with the same arguments this many times
+# OpencodeStateSource's progress signals, reported to the Heart. With
+# opencode_interventions = true the intervention policy acts on them too: a stuck loop
+# is nudged once, then escalated; a repeated tool failure is escalated; a run over the
+# soft limit is nudged once, then compacted if it is large; agenda runs that finish with
+# no edits are escalated as a report (never retried). Nothing here ever cancels a run.
+# A run repeating the same tool call with the same arguments this many times
 # in a row is reported as stuck in a loop.
 opencode_stuck_loop_repeats = 5
 
@@ -124,9 +128,10 @@ opencode_run_soft_limit_seconds = 600.0
 
 # The Heart's bounded, deterministic interventions on the OpenCode executor
 # (issue #79): retry a failed/timed-out run, nudge a stalled session, pause
-# intake on repeated failures, or escalate to the Brain as a last resort. false
-# (the default) is a byte-for-byte no-op — build_tick_loop never constructs the
-# handler at all.
+# intake on repeated failures, react to the progress signals above, or escalate to
+# the Brain as a last resort. The Brain's payload is always a fixed summary (signal
+# name, run id, count, elapsed time), never a transcript. false (the default) is a
+# byte-for-byte no-op — build_tick_loop never constructs the handler at all.
 opencode_interventions = false
 
 # Per-run ceiling on retry/nudge attempts, read from the run's own intervention
@@ -151,6 +156,10 @@ opencode_intervention_cooldown_ticks = 5
 # A hard, rolling, process-lifetime-only ceiling (wall-clock) across every
 # opencode intervention attempt, including escalate_to_brain.
 opencode_max_interventions_per_hour = 6
+
+# A run over opencode_run_soft_limit_seconds, already nudged once, is compacted (never
+# cancelled) only when it has made at least this many tool calls.
+opencode_compact_min_tool_calls = 100
 
 [heart.tick.fault_injection]
 # A soak/dev-only mode (issue #72) that forces real, scheduled tick faults — a

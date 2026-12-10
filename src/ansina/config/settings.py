@@ -218,7 +218,8 @@ class TickSettings(BaseModel):
     # `opencode_tool_failure_window_seconds`. `opencode_run_soft_limit_seconds` is the
     # run time past which a still-`running` run is reported as over budget, *before*
     # `[opencode] run_timeout_seconds` (the hard limit) kills it, so keep it below that.
-    # Signals only: none of them acts on a run.
+    # Issue #104: with `opencode_interventions` on, `DeterministicInterventionPolicy`
+    # reacts to them (nudge / compact / escalate_to_brain; never cancels a run).
     opencode_stuck_loop_repeats: int = Field(default=5, ge=2)
     opencode_tool_failure_repeats: int = Field(default=3, ge=2)
     opencode_tool_failure_window_seconds: float = Field(default=120.0, gt=0)
@@ -246,6 +247,11 @@ class TickSettings(BaseModel):
     # that bounds all five actions together, so the escalate fallback can never
     # itself become the feedback loop this ceiling exists to prevent.
     opencode_max_interventions_per_hour: int = Field(default=6, ge=1)
+    # Issue #104: how many tool calls a run over its soft limit must have made for the
+    # policy to compact its session (after one nudge) instead of leaving it be. The
+    # run's live tool-call count is the size measure: the one number the run service
+    # holds while the run is still going.
+    opencode_compact_min_tool_calls: int = Field(default=100, ge=1)
 
     # Issue #99: the Heart's gated start of the day's work
     # (`heart.tick.agenda_start_handler.AgendaStartHandler`). Inside deterministic

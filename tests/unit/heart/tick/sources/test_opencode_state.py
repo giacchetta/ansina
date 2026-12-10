@@ -11,7 +11,13 @@ from ansina.heart.tick.snapshot import (
     build_prompt,
     collect_items,
 )
-from ansina.heart.tick.sources.opencode_state import OpencodeStateSource
+from ansina.heart.tick.sources.opencode_state import (
+    OpencodeStateSource,
+    ProgressThresholds,
+    failing_tool,
+    over_budget_seconds,
+    stuck_loop,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +28,7 @@ class _FakeRunningRun:
     identical_call_streak: int = 0
     identical_call_tool: str | None = None
     tool_failure_times: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    tool_call_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -577,3 +584,46 @@ class _FixedSource:
 
     def collect(self) -> tuple[SnapshotItem, ...]:
         return (self._item,)
+
+
+# --- the shared signal functions (issue #104) ------------------------------------
+
+
+def test_stuck_loop_returns_the_streak_only_at_or_past_the_threshold() -> None:
+    thresholds = ProgressThresholds(stuck_loop_repeats=5)
+
+    assert (
+        stuck_loop(
+            _FakeRunningRun("a", None, None, identical_call_streak=4), thresholds
+        )
+        is None
+    )
+    assert (
+        stuck_loop(
+            _FakeRunningRun("a", None, None, identical_call_streak=7), thresholds
+        )
+        == 7
+    )
+
+
+def test_failing_tool_returns_the_worst_tool_and_its_failure_count() -> None:
+    thresholds = ProgressThresholds()
+    four = tuple(iso(_NOW - timedelta(seconds=s)) for s in (10, 20, 30, 40))
+    three = four[:3]
+    run = _FakeRunningRun(
+        "a", None, None, tool_failure_times={"read": three, "shell": four}
+    )
+
+    assert failing_tool(run, _NOW, thresholds) == ("shell", 4)
+    assert failing_tool(_FakeRunningRun("b", None, None), _NOW, thresholds) is None
+
+
+def test_over_budget_seconds_returns_the_elapsed_time_past_the_limit() -> None:
+    thresholds = ProgressThresholds(run_soft_limit_seconds=600)
+    old = _FakeRunningRun("a", iso(_NOW - timedelta(seconds=700)), None)
+    young = _FakeRunningRun("b", iso(_NOW - timedelta(seconds=600)), None)
+    unstarted = _FakeRunningRun("c", None, None)
+
+    assert over_budget_seconds(old, _NOW, thresholds) == 700.0
+    assert over_budget_seconds(young, _NOW, thresholds) is None
+    assert over_budget_seconds(unstarted, _NOW, thresholds) is None

@@ -114,6 +114,7 @@ def test_a_synthetic_stuck_loop_builds_the_streak() -> None:
 
     assert progress.identical_call_streak == 6
     assert progress.identical_call_tool == "read"
+    assert progress.tool_calls == 6
 
 
 def test_a_healthy_run_never_builds_a_streak() -> None:

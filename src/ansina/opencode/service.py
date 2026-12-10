@@ -115,6 +115,8 @@ class RunningRunSnapshot:
     identical_call_streak: int = 0
     identical_call_tool: str | None = None
     tool_failure_times: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Issue #104: tool calls made so far, the run's live size.
+    tool_call_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +240,7 @@ class OpencodeRunService:
                     tool_failure_times=(
                         progress.tool_failure_times if progress else {}
                     ),
+                    tool_call_count=progress.tool_calls if progress else 0,
                 )
             )
         return snapshots

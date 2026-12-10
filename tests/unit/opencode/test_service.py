@@ -742,6 +742,7 @@ async def test_running_runs_reports_a_live_stuck_loop_and_tool_failures(
 
     assert snapshot.id == run.id
     assert snapshot.identical_call_streak == 4
+    assert snapshot.tool_call_count == 4
     assert snapshot.identical_call_tool == "read"
     assert list(snapshot.tool_failure_times) == ["read"]
     assert len(snapshot.tool_failure_times["read"]) == 1
@@ -781,6 +782,7 @@ async def test_a_running_row_with_no_in_memory_progress_reports_defaults(
     (snapshot,) = service.running_runs()
 
     assert snapshot.identical_call_streak == 0
+    assert snapshot.tool_call_count == 0
     assert snapshot.identical_call_tool is None
     assert snapshot.tool_failure_times == {}
 

@@ -13,7 +13,10 @@ progress and not only whether it is alive: an identical tool call repeated in a 
 tool failing repeatedly, a run past its soft time budget, and (as a recent-window count,
 Heart-started runs only) runs that succeeded having produced no edit. All four are
 deterministic, computed from counts and timestamps the run service already holds, and
-signals only: no decision here changes policy.
+signals only: no decision here changes policy. Issue #104 lets
+`DeterministicInterventionPolicy` act on them, through the same `stuck_loop`/
+`failing_tool`/`over_budget_seconds` functions below, so the Heart is shown exactly what
+the policy judges and the two can never disagree.
 
 Deliberately depends on one small structural `Protocol` (`OpencodeStateProbe`, plus
 its two attribute-only sub-`Protocol`s `RunningRunState`/`OutcomeCounts`) rather than
@@ -44,6 +47,7 @@ ever trimmed).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -78,6 +82,11 @@ class RunningRunState(Protocol):
     def tool_failure_times(self) -> Mapping[str, tuple[str, ...]]:
         """Per tool, ISO timestamps of its recent failures in this run (compared
         lexicographically, like every timestamp here)."""
+        ...
+
+    @property
+    def tool_call_count(self) -> int:
+        """Tool calls the run has made so far (the run's own size, live)."""
         ...
 
 
@@ -125,6 +134,54 @@ class OpencodeStateProbe(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class ProgressThresholds:
+    """The three per-run progress thresholds, shared by this source and the
+    intervention policy. Defaults mirror `[heart.tick]`'s.
+    """
+
+    stuck_loop_repeats: int = 5
+    tool_failure_repeats: int = 3
+    tool_failure_window_seconds: float = 120.0
+    run_soft_limit_seconds: float = 600.0
+
+
+def stuck_loop(run: RunningRunState, thresholds: ProgressThresholds) -> int | None:
+    """The run's identical-call streak if it has reached the threshold, else `None`."""
+    streak = run.identical_call_streak
+    return streak if streak >= thresholds.stuck_loop_repeats else None
+
+
+def failing_tool(
+    run: RunningRunState, now: datetime, thresholds: ProgressThresholds
+) -> tuple[str, int] | None:
+    """`(tool, failures)` for the tool in `run` with the most failures inside the
+    window, if it reaches the threshold. Ties break by name so the wording is stable.
+    """
+    since = iso(now - timedelta(seconds=thresholds.tool_failure_window_seconds))
+    worst: tuple[int, str] | None = None
+    for tool, times in run.tool_failure_times.items():
+        recent = sum(1 for failed_at in times if failed_at >= since)
+        if recent >= thresholds.tool_failure_repeats and (
+            worst is None or (recent, tool) > worst
+        ):
+            worst = (recent, tool)
+    return (worst[1], worst[0]) if worst is not None else None
+
+
+def over_budget_seconds(
+    run: RunningRunState, now: datetime, thresholds: ProgressThresholds
+) -> float | None:
+    """How long `run` has been running when that is past the soft limit, else `None`.
+    Measured from `started_at`; a run with none cannot be over budget (see
+    `OpencodeStateSource._stalled_item` for the same guard).
+    """
+    if run.started_at is None:
+        return None
+    elapsed = now.timestamp() - parse_iso(run.started_at).timestamp()
+    return elapsed if elapsed > thresholds.run_soft_limit_seconds else None
+
+
 class OpencodeStateSource:
     """A `StateSnapshotSource` over the OpenCode executor's own live state.
 
@@ -151,10 +208,12 @@ class OpencodeStateSource:
         self._probe = probe
         self._stall_seconds = stall_seconds
         self._recent_window_minutes = recent_window_minutes
-        self._stuck_loop_repeats = stuck_loop_repeats
-        self._tool_failure_repeats = tool_failure_repeats
-        self._tool_failure_window_seconds = tool_failure_window_seconds
-        self._run_soft_limit_seconds = run_soft_limit_seconds
+        self._thresholds = ProgressThresholds(
+            stuck_loop_repeats=stuck_loop_repeats,
+            tool_failure_repeats=tool_failure_repeats,
+            tool_failure_window_seconds=tool_failure_window_seconds,
+            run_soft_limit_seconds=run_soft_limit_seconds,
+        )
         self._clock = clock
 
     def collect(self) -> tuple[SnapshotItem, ...]:
@@ -246,13 +305,13 @@ class OpencodeStateSource:
         stuck = [
             f"{run.id} ({run.identical_call_tool})"
             for run in running
-            if run.identical_call_streak >= self._stuck_loop_repeats
+            if stuck_loop(run, self._thresholds) is not None
         ]
         if not stuck:
             return None
         return (
             f"{len(stuck)} OpenCode run(s) stuck repeating the same tool call "
-            f"(>= {self._stuck_loop_repeats} identical calls in a row): "
+            f"(>= {self._thresholds.stuck_loop_repeats} identical calls in a row): "
             + ", ".join(stuck)
             + "."
         )
@@ -260,51 +319,36 @@ class OpencodeStateSource:
     def _tool_failure_finding(
         self, now: datetime, running: Sequence[RunningRunState]
     ) -> str | None:
-        since = iso(now - timedelta(seconds=self._tool_failure_window_seconds))
         failing: list[str] = []
         for run in running:
-            worst = self._worst_failing_tool(run, since)
+            worst = failing_tool(run, now, self._thresholds)
             if worst is not None:
-                failing.append(f"{run.id} ({worst})")
+                failing.append(f"{run.id} ({worst[0]})")
         if not failing:
             return None
         return (
             f"{len(failing)} OpenCode run(s) with a tool failing repeatedly "
-            f"(>= {self._tool_failure_repeats} failures in "
-            f"{self._tool_failure_window_seconds:.0f}s): " + ", ".join(failing) + "."
+            f"(>= {self._thresholds.tool_failure_repeats} failures in "
+            f"{self._thresholds.tool_failure_window_seconds:.0f}s): "
+            + ", ".join(failing)
+            + "."
         )
-
-    def _worst_failing_tool(self, run: RunningRunState, since: str) -> str | None:
-        """The tool in `run` with the most failures since `since`, if it reaches the
-        threshold. Ties break by name so the wording is stable.
-        """
-        worst: tuple[int, str] | None = None
-        for tool, times in run.tool_failure_times.items():
-            recent = sum(1 for failed_at in times if failed_at >= since)
-            if recent >= self._tool_failure_repeats and (
-                worst is None or (recent, tool) > worst
-            ):
-                worst = (recent, tool)
-        return worst[1] if worst is not None else None
 
     def _over_budget_finding(
         self, now: datetime, running: Sequence[RunningRunState]
     ) -> str | None:
-        """A run past the soft time budget, measured from `started_at` (a run that has
-        no `started_at` cannot be over budget; see `_stalled_item` for the same guard).
-        """
-        threshold = now.timestamp() - self._run_soft_limit_seconds
         over = [
             run.id
             for run in running
-            if run.started_at is not None
-            and parse_iso(run.started_at).timestamp() < threshold
+            if over_budget_seconds(run, now, self._thresholds) is not None
         ]
         if not over:
             return None
         return (
-            f"{len(over)} OpenCode run(s) past the {self._run_soft_limit_seconds:.0f}s "
-            "soft time limit: " + ", ".join(over) + "."
+            f"{len(over)} OpenCode run(s) past the "
+            f"{self._thresholds.run_soft_limit_seconds:.0f}s soft time limit: "
+            + ", ".join(over)
+            + "."
         )
 
     def _recent_outcomes_item(self, now: datetime) -> SnapshotItem:

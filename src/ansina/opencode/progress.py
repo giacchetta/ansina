@@ -7,13 +7,14 @@ ends, so it never grows without bound and nothing here reaches `opencode_runs` o
 telemetry. A tool call's *arguments* are only ever seen as the digest
 `ansina.opencode.events.ToolFacts.args_hash`, never stored.
 
-It tracks three things from the run's tool events, on both the server's SSE stream and
+It tracks four things from the run's tool events, on both the server's SSE stream and
 the CLI's `tool_use` lines (one vocabulary, `ansina.opencode.events`):
 
 - the **identical-call streak**: how many times in a row the same tool was called with
   the same arguments (a different call resets it to one);
 - **tool failures**: when each tool failed, bounded per tool, so a reader can count the
   failures inside whatever window it cares about (a denial is a failure here);
+- the **tool call count** so far (live, in memory: how large the run is);
 - the **edit/write call count**, the one number persisted (as
   `opencode_runs.edit_call_count`) so a finished run can be judged "produced no diff".
 
@@ -50,6 +51,7 @@ class RunProgress:
         self._streak = 0
         self._failures: dict[str, deque[str]] = {}
         self._edit_calls = 0
+        self._tool_calls = 0
 
     @property
     def identical_call_streak(self) -> int:
@@ -65,6 +67,11 @@ class RunProgress:
     def tool_failure_times(self) -> Mapping[str, tuple[str, ...]]:
         """Per tool, the ISO timestamps of its recent failures, oldest first. A copy."""
         return {tool: tuple(times) for tool, times in self._failures.items()}
+
+    @property
+    def tool_calls(self) -> int:
+        """Tool calls made so far in this run."""
+        return self._tool_calls
 
     @property
     def edit_calls(self) -> int:
@@ -95,6 +102,7 @@ class RunProgress:
         key = (name, args_hash)
         self._streak = self._streak + 1 if key == self._streak_key else 1
         self._streak_key = key
+        self._tool_calls += 1
         if name in EDIT_TOOLS:
             self._edit_calls += 1
 
