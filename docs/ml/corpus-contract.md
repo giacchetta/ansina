@@ -457,7 +457,7 @@ Event-specific fields, present only on the matching `event` value:
 
 | `event` | Additional fields |
 |---|---|
-| `submitted` | `prompt` (string, **truncated preview**, never the full unbounded prompt), `continue_last`/`fork` (bool), `model`/`agent` (string), `auto_approve` (bool \| null), `origin` (string — `"manual"`\|`"intervention"`\|`"agenda"`: the API, a Heart retry/nudge, or the agenda, meaning the Heart's gated start and the end-of-day handoff; the same values as `opencode_runs.origin`) |
+| `submitted` | `prompt` (string, **truncated preview**, never the full unbounded prompt), `continue_last`/`fork` (bool), `model`/`agent` (string), `auto_approve` (bool \| null), `origin` (string — `"manual"`\|`"intervention"`\|`"agenda"`: the API, a Heart retry/nudge, or the agenda, meaning the Heart's gated start and the end-of-day handoff; the same values as `opencode_runs.origin`, except that table also has a separate `handoff` value, which this field reports as `"agenda"`) |
 | `started` | none |
 | `run_event` | `raw_type` (string, redacted+truncated by the adapter), `payload` (string, the full redacted+truncated captured line — the lossless fallback), plus whichever of `tool`/`command`/`path` (a tool call), `permission`/`pattern`/`decision` (a permission denial), or `prompt_tokens`/`completion_tokens`/`cost` (a usage report) the payload happens to carry — a best-effort, forward-compatible passthrough, never a required classification (Ansina's own `RunEventType` classification is not a field on this line; consumers classify from `raw_type`) |
 | `completed`\|`failed`\|`timeout` | `exit_code` (int \| null), `duration_seconds` (float), `events_emitted`/`events_skipped` (int), `truncated` (bool), `error` (string \| null) |

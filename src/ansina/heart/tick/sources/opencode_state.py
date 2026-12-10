@@ -8,6 +8,13 @@ failures/timeouts/permission-denials, whether intake is paused). No decision han
 no action, no model call — a later, still-pending issue (#79, blocked by this one)
 is what the Heart eventually acts through.
 
+Issue #103 adds the progress signals, so the Heart can see whether a run is making
+progress and not only whether it is alive: an identical tool call repeated in a row, one
+tool failing repeatedly, a run past its soft time budget, and (as a recent-window count,
+Heart-started runs only) runs that succeeded having produced no edit. All four are
+deterministic, computed from counts and timestamps the run service already holds, and
+signals only: no decision here changes policy.
+
 Deliberately depends on one small structural `Protocol` (`OpencodeStateProbe`, plus
 its two attribute-only sub-`Protocol`s `RunningRunState`/`OutcomeCounts`) rather than
 importing `ansina.opencode.service.OpencodeRunService` concretely or
@@ -60,6 +67,18 @@ class RunningRunState(Protocol):
     def started_at(self) -> str | None: ...
     @property
     def last_event_at(self) -> str | None: ...
+    @property
+    def identical_call_streak(self) -> int:
+        """How many times in a row the run's latest tool call repeated."""
+        ...
+
+    @property
+    def identical_call_tool(self) -> str | None: ...
+    @property
+    def tool_failure_times(self) -> Mapping[str, tuple[str, ...]]:
+        """Per tool, ISO timestamps of its recent failures in this run (compared
+        lexicographically, like every timestamp here)."""
+        ...
 
 
 class OutcomeCounts(Protocol):
@@ -74,6 +93,10 @@ class OutcomeCounts(Protocol):
     def timeout(self) -> int: ...
     @property
     def permission_denied(self) -> int: ...
+    @property
+    def no_diff(self) -> int:
+        """Heart-started runs that succeeded with no `edit`/`write` tool call."""
+        ...
 
 
 class OpencodeStateProbe(Protocol):
@@ -119,21 +142,32 @@ class OpencodeStateSource:
         *,
         stall_seconds: float,
         recent_window_minutes: int,
+        stuck_loop_repeats: int,
+        tool_failure_repeats: int,
+        tool_failure_window_seconds: float,
+        run_soft_limit_seconds: float,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._probe = probe
         self._stall_seconds = stall_seconds
         self._recent_window_minutes = recent_window_minutes
+        self._stuck_loop_repeats = stuck_loop_repeats
+        self._tool_failure_repeats = tool_failure_repeats
+        self._tool_failure_window_seconds = tool_failure_window_seconds
+        self._run_soft_limit_seconds = run_soft_limit_seconds
         self._clock = clock
 
     def collect(self) -> tuple[SnapshotItem, ...]:
-        """Exactly three items, always — the same "stable prompt shape" reasoning
-        `DaemonStateSource.collect()` already documents for its own fixed five.
+        """Exactly four items, always — the same "stable prompt shape" reasoning
+        `DaemonStateSource.collect()` already documents for its own fixed five. The
+        running runs are read once and shared by the two items that judge them.
         """
         now = self._clock()
+        running = self._probe.running_runs()
         return (
             self._activity_item(),
-            self._stalled_item(now),
+            self._stalled_item(now, running),
+            self._progress_item(now, running),
             self._recent_outcomes_item(now),
         )
 
@@ -148,7 +182,9 @@ class OpencodeStateSource:
             priority=_PRIORITY_INFO,
         )
 
-    def _stalled_item(self, now: datetime) -> SnapshotItem:
+    def _stalled_item(
+        self, now: datetime, running: Sequence[RunningRunState]
+    ) -> SnapshotItem:
         """A `running` run is stalled when it's gone `stall_seconds` with no new
         event — measured from `last_event_at`, falling back to `started_at` when no
         event has arrived yet. A run that keeps producing events stays healthy no
@@ -157,7 +193,7 @@ class OpencodeStateSource:
         """
         threshold = now.timestamp() - self._stall_seconds
         stalled_ids: list[str] = []
-        for run in self._probe.running_runs():
+        for run in running:
             reference = run.last_event_at or run.started_at
             if reference is None:
                 # No event yet and no `started_at` either — can't happen through any
@@ -180,15 +216,113 @@ class OpencodeStateSource:
             source=self.name, text="No stalled OpenCode runs.", priority=_PRIORITY_INFO
         )
 
+    def _progress_item(
+        self, now: datetime, running: Sequence[RunningRunState]
+    ) -> SnapshotItem:
+        """Whether the running runs are making progress: one item, however many of the
+        three per-run signals fire (a stuck loop, a tool failing repeatedly, a run past
+        its soft budget). Healthy is a single short info line.
+        """
+        findings = [
+            finding
+            for finding in (
+                self._stuck_loop_finding(running),
+                self._tool_failure_finding(now, running),
+                self._over_budget_finding(now, running),
+            )
+            if finding is not None
+        ]
+        if findings:
+            return SnapshotItem(
+                source=self.name, text=" ".join(findings), priority=_PRIORITY_FAULT
+            )
+        return SnapshotItem(
+            source=self.name,
+            text="OpenCode runs are making progress.",
+            priority=_PRIORITY_INFO,
+        )
+
+    def _stuck_loop_finding(self, running: Sequence[RunningRunState]) -> str | None:
+        stuck = [
+            f"{run.id} ({run.identical_call_tool})"
+            for run in running
+            if run.identical_call_streak >= self._stuck_loop_repeats
+        ]
+        if not stuck:
+            return None
+        return (
+            f"{len(stuck)} OpenCode run(s) stuck repeating the same tool call "
+            f"(>= {self._stuck_loop_repeats} identical calls in a row): "
+            + ", ".join(stuck)
+            + "."
+        )
+
+    def _tool_failure_finding(
+        self, now: datetime, running: Sequence[RunningRunState]
+    ) -> str | None:
+        since = iso(now - timedelta(seconds=self._tool_failure_window_seconds))
+        failing: list[str] = []
+        for run in running:
+            worst = self._worst_failing_tool(run, since)
+            if worst is not None:
+                failing.append(f"{run.id} ({worst})")
+        if not failing:
+            return None
+        return (
+            f"{len(failing)} OpenCode run(s) with a tool failing repeatedly "
+            f"(>= {self._tool_failure_repeats} failures in "
+            f"{self._tool_failure_window_seconds:.0f}s): " + ", ".join(failing) + "."
+        )
+
+    def _worst_failing_tool(self, run: RunningRunState, since: str) -> str | None:
+        """The tool in `run` with the most failures since `since`, if it reaches the
+        threshold. Ties break by name so the wording is stable.
+        """
+        worst: tuple[int, str] | None = None
+        for tool, times in run.tool_failure_times.items():
+            recent = sum(1 for failed_at in times if failed_at >= since)
+            if recent >= self._tool_failure_repeats and (
+                worst is None or (recent, tool) > worst
+            ):
+                worst = (recent, tool)
+        return worst[1] if worst is not None else None
+
+    def _over_budget_finding(
+        self, now: datetime, running: Sequence[RunningRunState]
+    ) -> str | None:
+        """A run past the soft time budget, measured from `started_at` (a run that has
+        no `started_at` cannot be over budget; see `_stalled_item` for the same guard).
+        """
+        threshold = now.timestamp() - self._run_soft_limit_seconds
+        over = [
+            run.id
+            for run in running
+            if run.started_at is not None
+            and parse_iso(run.started_at).timestamp() < threshold
+        ]
+        if not over:
+            return None
+        return (
+            f"{len(over)} OpenCode run(s) past the {self._run_soft_limit_seconds:.0f}s "
+            "soft time limit: " + ", ".join(over) + "."
+        )
+
     def _recent_outcomes_item(self, now: datetime) -> SnapshotItem:
         since = iso(now - timedelta(minutes=self._recent_window_minutes))
         counts = self._probe.recent_outcome_counts(since=since)
-        if counts.failed or counts.timeout or counts.permission_denied:
+        if (
+            counts.failed
+            or counts.timeout
+            or counts.permission_denied
+            or counts.no_diff
+        ):
             parts = [
                 f"{counts.failed} failed",
                 f"{counts.timeout} timed out",
                 f"{counts.permission_denied} permission denial(s)",
             ]
+            if counts.no_diff:
+                parts.append(f"{counts.no_diff} agenda run(s) finished with no edits")
             return SnapshotItem(
                 source=self.name,
                 text=(

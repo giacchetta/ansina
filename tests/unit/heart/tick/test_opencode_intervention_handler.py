@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -69,6 +69,9 @@ class _FakeRunningRun:
     id: str
     started_at: str | None
     last_event_at: str | None
+    identical_call_streak: int = 0
+    identical_call_tool: str | None = None
+    tool_failure_times: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +79,7 @@ class _FakeOutcomeCounts:
     failed: int = 0
     timeout: int = 0
     permission_denied: int = 0
+    no_diff: int = 0
 
 
 class _FakeTarget:

@@ -7,6 +7,7 @@ import pytest
 
 from ansina.auth.clock import iso
 from ansina.opencode.repository import (
+    OpencodeRun,
     OpencodeRunOrigin,
     OpencodeRunRepository,
     RunTiming,
@@ -411,7 +412,7 @@ def test_recent_outcome_counts_sums_failed_timeout_and_permission_denied(
     )
 
     since = iso(_NOW.replace(year=_NOW.year - 1))
-    failed_count, timeout_count, permission_denied_total = (
+    failed_count, timeout_count, permission_denied_total, no_diff = (
         repository.recent_outcome_counts(since)
     )
 
@@ -419,6 +420,8 @@ def test_recent_outcome_counts_sums_failed_timeout_and_permission_denied(
     assert timeout_count == 1
     # Summed across *every* recent row regardless of status, not just failed/timeout.
     assert permission_denied_total == 2 + 1 + 5
+    # None of these was agenda-started, so none counts as "no diff".
+    assert no_diff == 0
 
 
 def test_recent_outcome_counts_excludes_rows_at_or_before_since(db: Database) -> None:
@@ -429,11 +432,91 @@ def test_recent_outcome_counts_excludes_rows_at_or_before_since(db: Database) ->
 
     counts = repository.recent_outcome_counts(iso(_NOW))
 
-    assert counts == (0, 0, 0)
+    assert counts == (0, 0, 0, 0)
 
 
 def test_recent_outcome_counts_on_an_empty_table_is_all_zero(db: Database) -> None:
-    assert OpencodeRunRepository(db).recent_outcome_counts(iso(_NOW)) == (0, 0, 0)
+    assert OpencodeRunRepository(db).recent_outcome_counts(iso(_NOW)) == (0, 0, 0, 0)
+
+
+def _finish(
+    repository: OpencodeRunRepository,
+    *,
+    origin: OpencodeRunOrigin,
+    status: str,
+    edit_call_count: int | None = None,
+) -> OpencodeRun:
+    run = repository.create(created_at=iso(_NOW), prompt="p", origin=origin)
+    repository.update_status(run.id, "running", started_at=iso(_NOW))
+    return repository.update_status(
+        run.id, status, completed_at=iso(_NOW), edit_call_count=edit_call_count
+    )
+
+
+def test_recent_outcome_counts_counts_only_agenda_runs_that_succeeded_without_edits(
+    db: Database,
+) -> None:
+    repository = OpencodeRunRepository(db)
+    # The one that counts: Heart-started, succeeded, no edit/write call.
+    _finish(repository, origin=OpencodeRunOrigin.AGENDA, status="succeeded")
+    # Heart-started but it edited something; or did not succeed.
+    _finish(
+        repository,
+        origin=OpencodeRunOrigin.AGENDA,
+        status="succeeded",
+        edit_call_count=2,
+    )
+    _finish(repository, origin=OpencodeRunOrigin.AGENDA, status="failed")
+    # Not Heart-started work: handoff, retry/nudge and manual runs are never judged.
+    for origin in (
+        OpencodeRunOrigin.HANDOFF,
+        OpencodeRunOrigin.INTERVENTION,
+        OpencodeRunOrigin.MANUAL,
+    ):
+        _finish(repository, origin=origin, status="succeeded")
+
+    since = iso(_NOW.replace(year=_NOW.year - 1))
+    *_, no_diff = repository.recent_outcome_counts(since)
+
+    assert no_diff == 1
+
+
+def test_update_status_persists_the_edit_call_count(db: Database) -> None:
+    repository = OpencodeRunRepository(db)
+    run = _finish(
+        repository,
+        origin=OpencodeRunOrigin.AGENDA,
+        status="succeeded",
+        edit_call_count=3,
+    )
+
+    assert run.edit_call_count == 3
+    assert repository.get(run.id) == run
+
+
+def test_a_new_run_starts_with_no_edit_calls(db: Database) -> None:
+    run = OpencodeRunRepository(db).create(created_at=iso(_NOW), prompt="p")
+
+    assert run.edit_call_count == 0
+
+
+def test_a_handoff_run_round_trips_its_origin(db: Database) -> None:
+    run = OpencodeRunRepository(db).create(
+        created_at=iso(_NOW), prompt="p", origin=OpencodeRunOrigin.HANDOFF
+    )
+
+    assert run.origin is OpencodeRunOrigin.HANDOFF
+
+
+def test_the_corpus_contract_reports_a_handoff_origin_as_agenda() -> None:
+    """`submitted.origin` is a documented consumer-facing enum (`manual|intervention|
+    agenda`) that counts the handoff as `agenda`; no value there is widened."""
+    assert OpencodeRunOrigin.HANDOFF.telemetry_value == "agenda"
+    assert {o.telemetry_value for o in OpencodeRunOrigin} == {
+        "manual",
+        "intervention",
+        "agenda",
+    }
 
 
 # --- issue #79: `recent_retryable_runs`/`increment_intervention_count` -------------

@@ -187,7 +187,7 @@ async def test_a_day_that_has_ended_gets_a_handoff_then_a_compaction(
     assert request.session_id == "ses_1"
     assert request.prompt == "Hand off Monday 2026-05-04."
     assert (request.fork, request.continue_last) == (False, False)
-    assert target.origins == [OpencodeRunOrigin.AGENDA]
+    assert target.origins == [OpencodeRunOrigin.HANDOFF]
     stored = _stored(sessions)
     assert stored.status == "compacted"
     assert stored.compacted_at == "2026-05-04T18:00:05.000Z"

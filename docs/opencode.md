@@ -630,7 +630,7 @@ agenda_start = true
 - **When every gate is open** the handler sends `kickoff_prompt` when today has no
   session yet, else `continue_prompt`, as a run in the daily session, recorded as
   `origin = "agenda"` (runs through the API are `manual`, a Heart retry or nudge is
-  `intervention`; `GET /opencode/runs` shows it).
+  `intervention`, the end-of-day handoff run is `handoff`; `GET /opencode/runs` shows it).
 - **What the Heart sees** (`agenda_state` in its snapshot): whether the window is
   open, whether the executor is idle or busy, whether today's session started, how
   many of the day's runs are used, and how long ago the last run ended and how it
@@ -668,7 +668,7 @@ never blocked by them.
 
 **Telemetry for a day.** Each run's `submitted` line in the `kind=opencode/` stream
 says who started it (`origin`: `manual`, `intervention` or `agenda`; the handoff is
-`agenda`). Every close writes one `day_close` line: `compacted` or `closed`, the reason,
+`agenda` here, though `GET /opencode/runs` lists it as `handoff`). Every close writes one `day_close` line: `compacted` or `closed`, the reason,
 the handoff run's id and how long the compaction took. A run's lines name the session it
 ran in once it is known, so a fork's `submitted` line carries yesterday's session and
 its events carry the new one. Together these answer "did the day close, how, and did

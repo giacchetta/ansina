@@ -687,6 +687,7 @@ class _FakeOutcomeCounts:
     failed: int = 0
     timeout: int = 0
     permission_denied: int = 0
+    no_diff: int = 0
 
 
 class _FakeOpencodeProbe:
@@ -784,6 +785,10 @@ def test_build_tick_loop_wires_opencode_thresholds_from_settings(
 ) -> None:
     monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_STALL_SECONDS", "123")
     monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_RECENT_WINDOW_MINUTES", "7")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_STUCK_LOOP_REPEATS", "4")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_TOOL_FAILURE_REPEATS", "6")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_TOOL_FAILURE_WINDOW_SECONDS", "45")
+    monkeypatch.setenv("ANSINA_HEART__TICK__OPENCODE_RUN_SOFT_LIMIT_SECONDS", "321")
     heart = _FakeHeart()
     settings = load_settings()
 
@@ -800,6 +805,10 @@ def test_build_tick_loop_wires_opencode_thresholds_from_settings(
     assert isinstance(source, OpencodeStateSource)
     assert source._stall_seconds == 123.0
     assert source._recent_window_minutes == 7
+    assert source._stuck_loop_repeats == 4
+    assert source._tool_failure_repeats == 6
+    assert source._tool_failure_window_seconds == 45.0
+    assert source._run_soft_limit_seconds == 321.0
 
 
 # --- CompositeDecisionHandler (issue #64) -------------------------------------------

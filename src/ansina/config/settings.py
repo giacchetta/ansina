@@ -211,6 +211,19 @@ class TickSettings(BaseModel):
     opencode_stall_seconds: float = Field(default=300.0, gt=0)
     opencode_recent_window_minutes: int = Field(default=15, ge=1)
 
+    # Issue #103: the thresholds of `OpencodeStateSource`'s four progress signals. A
+    # run is reported as repeating itself after `opencode_stuck_loop_repeats` identical
+    # tool calls in a row (same tool, same arguments), and as hitting a failing tool
+    # after `opencode_tool_failure_repeats` failures of one tool inside
+    # `opencode_tool_failure_window_seconds`. `opencode_run_soft_limit_seconds` is the
+    # run time past which a still-`running` run is reported as over budget, *before*
+    # `[opencode] run_timeout_seconds` (the hard limit) kills it, so keep it below that.
+    # Signals only: none of them acts on a run.
+    opencode_stuck_loop_repeats: int = Field(default=5, ge=2)
+    opencode_tool_failure_repeats: int = Field(default=3, ge=2)
+    opencode_tool_failure_window_seconds: float = Field(default=120.0, gt=0)
+    opencode_run_soft_limit_seconds: float = Field(default=600.0, gt=0)
+
     # Issue #79: `heart.tick.opencode_intervention_handler
     # .OpencodeInterventionHandler`'s own flag and three budgets — the Heart's
     # bounded, deterministic interventions on the OpenCode executor (retry/nudge/
