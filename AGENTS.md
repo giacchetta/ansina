@@ -30,7 +30,7 @@ Current state only. Subsystem depth lives in `docs/agents/`; read the routed doc
 - `src/ansina/` (src-layout, `py.typed`): `__main__.py` entry (`--dev` flag), then the packages below.
 - `tui/`: standalone `ansina-tui` client (own `pyproject.toml`/lock/CI). **Never imports `ansina`.**
 - `tests/unit/` mirrors `src/ansina/` 1:1 at 100% coverage; `tests/e2e/` boots `python -m ansina` (`--no-cov`).
-- `Makefile` (dev workflow; hardware/network targets are excluded from `check`), `scripts/` (remote/bench/smoke drivers), `deploy/vector.toml` (Vector sidecar config), `deploy/launchd/` (LaunchDaemon plist template, rendered by `scripts/install-service.sh`), `.github/workflows/` (`server.yml`, `tui.yml`, `e2e-ubuntu.yml`/`e2e-macos.yml` via reusable `_e2e.yml`), `ansina.example.toml` (config shape; copy to gitignored `ansina.toml`).
+- `Makefile` (dev workflow; hardware/network targets are excluded from `check`), `scripts/` (remote/bench/smoke drivers), `deploy/vector.toml` (Vector sidecar config), `deploy/launchd/` (LaunchDaemon plist template, rendered by `scripts/install-service.sh`), `.github/workflows/` (`server.yml`, `tui.yml`, `e2e-ubuntu.yml`/`e2e-macos.yml` via reusable `_e2e.yml`, `claude-review.yml`, and the generated `actions.lock`), `ansina.example.toml` (config shape; copy to gitignored `ansina.toml`).
 - `docs/`: `architecture/blueprint.md` (rationale/roadmap), `agents/` (this routing target), `heart/`, `ml/` (corpus contract + schemas), `deploy/` (Mac Mini install doc + production `ansina.toml` template), `dev-mode.md`, `opencode.md`, `opencode-agents.example.md` (generic example of OpenCode's own AGENTS.md), `service.md` (user-facing). `README.md` is a lean front door.
 - `.agents/` and `.githooks/`: hub-synced rules (gitignored; re-synced by `post-merge`). Never edit `.agents/` locally.
 
@@ -65,6 +65,7 @@ Package one-liners (not in a routed doc):
 - **Vector** (external binary, Dev Mode sidecar): **pinned to 0.45.x** (later releases are rejected by R2).
 - **OpenCode** v2 (external binary, Hands): `--version` via argv plus one supervised loopback-only `opencode serve` driven over HTTP + SSE (`httpx`); never a Python import.
 - **`tui/` deps**: Typer, httpx, Textual, rich (client-only; never share a dependency graph with the daemon).
+- **Claude Code action** (CI-time only, `claude-review.yml`): automatic read-only PR review via `anthropics/claude-code-action`; auth is the `CLAUDE_CODE_OAUTH_TOKEN` secret. Action commits are locked in `.github/workflows/actions.lock` (`gh actions-lock`).
 - **Cross-repo CI**: `post-on-merge.yml` calls a reusable workflow in `giacchetta/giacchetta.github.io` (CI-time only).
 - Secrets are env-only everywhere (`SecretStr`; a secret in the TOML is a startup error).
 
