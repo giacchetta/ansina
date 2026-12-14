@@ -1,0 +1,59 @@
+name: Claude Review
+
+# Fast automatic PR review by Claude Code (Haiku, low effort). Runs on ready
+# (non-draft) PRs from this repository only: fork PRs don't receive secrets.
+# Review-only: contents are read-only and the allowed tools can read the diff
+# and post comments, never commit or push (commit/push is human-only here).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+      actions: read # Required for Claude to read CI results on PRs
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - uses: anthropics/claude-code-action@v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request. Be fast and concise.
+
+            Focus on:
+            - Correctness bugs and unhandled edge cases.
+            - Security: secrets or tokens in code/logs, injection, authz gaps.
+            - Leaked private identifiers (hostnames, personal details, session URLs)
+              or competitive ML-analysis strategy: this is a public repository.
+            - Violations of the rules in AGENTS.md: subprocess policy, features
+              defaulting to off, tests mirroring src/ at 100% coverage, strict typing.
+              (`.agents/` is gitignored and absent in CI; ignore AGENTS.md's
+              execution-sequence steps that read it.)
+
+            Use inline comments only for concrete issues, and one short top-level
+            summary comment. Do not nitpick style that ruff already enforces.
+            This is a review only: never commit, push or edit files.
+
+          claude_args: |
+            --model claude-haiku-5-5
+            --effort low
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"

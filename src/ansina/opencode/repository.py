@@ -35,16 +35,27 @@ _ACTIVE_STATUSES: tuple[str, ...] = ("queued", "running")
 
 
 class OpencodeRunOrigin(StrEnum):
-    """Who started a run — `opencode_runs.origin`'s own `CHECK` (migration `0016`).
+    """Who started a run — `opencode_runs.origin`'s own `CHECK` (migration `0018`).
 
     `MANUAL` is every run submitted through the API and the default; `INTERVENTION` a
     Heart retry or nudge (`apply_intervention`); `AGENDA` a run the Heart's gated start
-    began (`AgendaStartHandler`).
+    began (`AgendaStartHandler`); `HANDOFF` the end-of-day handoff run (`DayCloser`),
+    kept apart from `AGENDA` because it writes a summary, not code, so the "no diff
+    produced" signal must not judge it.
     """
 
     MANUAL = "manual"
     INTERVENTION = "intervention"
     AGENDA = "agenda"
+    HANDOFF = "handoff"
+
+    @property
+    def telemetry_value(self) -> str:
+        """What the corpus contract's `submitted.origin` carries: the contract lists
+        `manual|intervention|agenda` and counts the handoff as `agenda`, so a handoff
+        reports `agenda` there rather than widening a consumer-facing enum.
+        """
+        return OpencodeRunOrigin.AGENDA.value if self is self.HANDOFF else self.value
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +83,7 @@ class OpencodeRun:
     retry_of: str | None
     intervention_count: int
     origin: OpencodeRunOrigin = OpencodeRunOrigin.MANUAL
+    edit_call_count: int = 0
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Self:
@@ -97,6 +109,7 @@ class OpencodeRun:
             retry_of=row["retry_of"],
             intervention_count=row["intervention_count"],
             origin=OpencodeRunOrigin(row["origin"]),
+            edit_call_count=row["edit_call_count"],
         )
 
 
@@ -171,6 +184,7 @@ class OpencodeRunRepository:
         event_count: int | None = None,
         tool_call_count: int | None = None,
         permission_denied_count: int | None = None,
+        edit_call_count: int | None = None,
         parse_error_count: int | None = None,
         prompt_tokens: int | None = None,
         completion_tokens: int | None = None,
@@ -207,6 +221,7 @@ class OpencodeRunRepository:
                        tool_call_count = COALESCE(?, tool_call_count),
                        permission_denied_count =
                            COALESCE(?, permission_denied_count),
+                       edit_call_count = COALESCE(?, edit_call_count),
                        parse_error_count = COALESCE(?, parse_error_count),
                        prompt_tokens = COALESCE(?, prompt_tokens),
                        completion_tokens = COALESCE(?, completion_tokens),
@@ -224,6 +239,7 @@ class OpencodeRunRepository:
                     event_count,
                     tool_call_count,
                     permission_denied_count,
+                    edit_call_count,
                     parse_error_count,
                     prompt_tokens,
                     completion_tokens,
@@ -325,16 +341,14 @@ class OpencodeRunRepository:
         )
         return [OpencodeRun.from_row(row) for row in rows]
 
-    def recent_outcome_counts(self, since: str) -> tuple[int, int, int]:
-        """`(failed_count, timeout_count, permission_denied_total)` for every row
-        with `created_at > since` — one query against `idx_opencode_runs_created_at`
-        (a `created_at` range scan), never a per-run scan. `permission_denied_total`
-        sums `permission_denied_count` across every recent row regardless of status
-        (a run can rack up denials without ever failing outright), not just the
-        failed/timeout ones — it will read `0` until a future issue actually
-        populates that column (see `OpencodeRunService`'s own module docstring on
-        why it's still reserved), which this method deliberately does not paper
-        over.
+    def recent_outcome_counts(self, since: str) -> tuple[int, int, int, int]:
+        """`(failed, timeout, permission_denied_total, no_diff)` for every row with
+        `created_at > since` — one query against `idx_opencode_runs_created_at` (a
+        `created_at` range scan), never a per-run scan. `permission_denied_total` sums
+        `permission_denied_count` across every recent row regardless of status (a run
+        can rack up denials without ever failing outright). `no_diff` counts runs the
+        Heart's gated start began (`origin = 'agenda'`: never a handoff, retry, nudge or
+        manual run) that ended `succeeded` having made no `edit`/`write` tool call.
         """
         row = (
             self._db.connection()
@@ -343,7 +357,9 @@ class OpencodeRunRepository:
             SELECT
                 COUNT(CASE WHEN status = 'failed' THEN 1 END),
                 COUNT(CASE WHEN status = 'timeout' THEN 1 END),
-                COALESCE(SUM(permission_denied_count), 0)
+                COALESCE(SUM(permission_denied_count), 0),
+                COUNT(CASE WHEN status = 'succeeded' AND origin = 'agenda'
+                                AND edit_call_count = 0 THEN 1 END)
             FROM opencode_runs
             WHERE created_at > ?
             """,
@@ -351,7 +367,7 @@ class OpencodeRunRepository:
             )
             .fetchone()
         )
-        return (int(row[0]), int(row[1]), int(row[2]))
+        return (int(row[0]), int(row[1]), int(row[2]), int(row[3]))
 
     def last_finished_status(self) -> str | None:
         """The status of the run that ended most recently (`succeeded`/`failed`/

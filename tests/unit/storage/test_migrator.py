@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -50,6 +51,7 @@ def test_fresh_database_reaches_the_latest_version(db: Database) -> None:
         (15, "opencode_sessions"),
         (16, "heart_journal_agenda_start"),
         (17, "opencode_sessions_close"),
+        (18, "opencode_runs_progress"),
     ]
 
 
@@ -76,6 +78,7 @@ def test_second_run_is_idempotent(db: Database) -> None:
         15,
         16,
         17,
+        18,
     ]
 
 
@@ -346,3 +349,64 @@ def test_rejects_a_database_ahead_of_the_bundled_migrations(
 
     with pytest.raises(MigrationError, match="newer schema"):
         run_migrations(db, root=migrations_dir)
+
+
+# --- migration 0018: the opencode_runs rebuild (issue #103) ---------------------------
+
+
+def _bundled_migrations_up_to(version: int, destination: Path) -> Path:
+    """A directory holding only the real bundled migrations `<= version`."""
+    destination.mkdir()
+    source = Path(__file__).parents[3] / "src/ansina/storage/migrations"
+    for sql in sorted(source.glob("*.sql")):
+        if int(sql.name.split("_", 1)[0]) <= version:
+            (destination / sql.name).write_text(sql.read_text(encoding="utf-8"))
+    return destination
+
+
+def test_0018_keeps_every_existing_run_and_adds_the_new_column_and_origin(
+    db: Database, tmp_path: Path
+) -> None:
+    run_migrations(db, root=_bundled_migrations_up_to(17, tmp_path / "up_to_17"))
+    conn = db.connection()
+    conn.execute(
+        "INSERT INTO opencode_runs (id, created_at, status, prompt, origin,"
+        " tool_call_count, retry_of, intervention_count)"
+        " VALUES ('r1', '2026-10-28T12:00:00.000Z', 'succeeded', 'p', 'agenda', 4,"
+        " 'r0', 2)"
+    )
+    conn.commit()
+
+    run_migrations(db)
+
+    row = conn.execute("SELECT * FROM opencode_runs WHERE id = 'r1'").fetchone()
+    assert (row["origin"], row["tool_call_count"], row["edit_call_count"]) == (
+        "agenda",
+        4,
+        0,
+    )
+    assert (row["retry_of"], row["intervention_count"]) == ("r0", 2)
+    # The widened CHECK admits the new origin and still refuses an unknown one.
+    conn.execute(
+        "INSERT INTO opencode_runs (id, created_at, status, prompt, origin)"
+        " VALUES ('r2', 'x', 'queued', 'p', 'handoff')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO opencode_runs (id, created_at, status, prompt, origin)"
+            " VALUES ('r3', 'x', 'queued', 'p', 'nonsense')"
+        )
+
+
+def test_0018_recreates_the_opencode_runs_indexes(db: Database) -> None:
+    run_migrations(db)
+
+    names = {
+        row["name"]
+        for row in db.connection().execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+            " AND tbl_name = 'opencode_runs'"
+        )
+    }
+
+    assert {"idx_opencode_runs_created_at", "idx_opencode_runs_status"} <= names

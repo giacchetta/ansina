@@ -215,7 +215,7 @@
           "model": "string",
           "agent": "string",
           "auto_approve": "bool | null",
-          "origin": "string (manual|intervention|agenda — who started the run: the API, a Heart retry/nudge, or the agenda: the Heart's gated start and the end-of-day handoff; the same values as opencode_runs.origin)"
+          "origin": "string (manual|intervention|agenda — who started the run: the API, a Heart retry/nudge, or the agenda: the Heart's gated start and the end-of-day handoff; the same values as opencode_runs.origin, except that table also has a separate handoff value, which this field reports as agenda)"
         },
         "started": {},
         "run_event": {

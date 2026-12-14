@@ -617,6 +617,56 @@ def test_tick_settings_via_toml(clean_env: None, tmp_cwd: Path) -> None:
     assert settings.heart.tick.jitter_seconds == 3.0  # untouched key keeps its default
 
 
+def test_tick_progress_signal_thresholds_default_and_load_from_toml(
+    clean_env: None, tmp_cwd: Path
+) -> None:
+    defaults = load_settings().heart.tick
+    assert defaults.opencode_stuck_loop_repeats == 5
+    assert defaults.opencode_tool_failure_repeats == 3
+    assert defaults.opencode_tool_failure_window_seconds == 120.0
+    assert defaults.opencode_run_soft_limit_seconds == 600.0
+
+    (tmp_cwd / "ansina.toml").write_text(
+        "[heart.tick]\nopencode_stuck_loop_repeats = 8\n"
+        "opencode_tool_failure_repeats = 4\n"
+        "opencode_tool_failure_window_seconds = 30.0\n"
+        "opencode_run_soft_limit_seconds = 90.0\n",
+        encoding="utf-8",
+    )
+    tick = load_settings().heart.tick
+
+    assert tick.opencode_stuck_loop_repeats == 8
+    assert tick.opencode_tool_failure_repeats == 4
+    assert tick.opencode_tool_failure_window_seconds == 30.0
+    assert tick.opencode_run_soft_limit_seconds == 90.0
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("OPENCODE_STUCK_LOOP_REPEATS", "1"),
+        ("OPENCODE_TOOL_FAILURE_REPEATS", "1"),
+        ("OPENCODE_TOOL_FAILURE_WINDOW_SECONDS", "0"),
+        ("OPENCODE_RUN_SOFT_LIMIT_SECONDS", "0"),
+    ],
+)
+def test_tick_progress_signal_thresholds_reject_values_that_never_make_sense(
+    clean_env: None,
+    tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    value: str,
+) -> None:
+    """One call is not a loop and one failure is not "repeated"; a zero window or
+    limit would fire on every run."""
+    monkeypatch.setenv(f"ANSINA_HEART__TICK__{key}", value)
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings()
+
+    assert f"heart.tick.{key.lower()}" in str(exc_info.value)
+
+
 def test_tick_interval_seconds_must_be_positive(
     clean_env: None, tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

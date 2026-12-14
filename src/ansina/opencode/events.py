@@ -27,6 +27,11 @@ A permission denial is not its own raw type on either path: the CLI reports a
 table's result into `PERMISSION_DENIED` from those two real shapes, so a denied
 call counts as a denial (and `tally` still counts the CLI's denied call as a call).
 
+Issue #103 adds `RunEvent.tool` (`ToolFacts`): the call id, tool name, a *hash* of the
+arguments and whether the call failed, read from the same untruncated parse. It exists
+for `ansina.opencode.progress.RunProgress` and is never persisted or sent to
+telemetry.
+
 Mirrors `heart.tick.decision`'s own shape exactly — one module holding both
 the enum and the pure, `None`-returning parser (the issue's own "Reuses"
 section names that module explicitly): `parse_run_event` never logs, never
@@ -38,6 +43,7 @@ does, counting a `None` result as skipped rather than fatal.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -64,19 +70,44 @@ class RunEventType(StrEnum):
 _SSE_DENIAL_ERROR_TYPE = "permission.rejected"
 _CLI_DENIAL_PREFIX = "Permission denied"
 _CLI_TOOL_RAW_TYPE = "tool_use"
+_SSE_TOOL_NAMED = "session.tool.input.started"
+_SSE_TOOL_CALLED = "session.tool.called"
+_SSE_TOOL_FAILED = "session.tool.failed"
+_SSE_TOOL_RAW_TYPES = frozenset(
+    {_SSE_TOOL_NAMED, _SSE_TOOL_CALLED, "session.tool.success", _SSE_TOOL_FAILED}
+)
 
 # Raw `type`/`event` string -> `RunEventType`: the one place classification is
 # decided, shared by the CLI's JSON lines and the server's SSE events. `tool_use`
 # is the CLI's single per-call line; `session.tool.called` is the server's.
 _RAW_TYPE_TO_EVENT_TYPE: Mapping[str, RunEventType] = {
     _CLI_TOOL_RAW_TYPE: RunEventType.TOOL_CALL,
-    "session.tool.called": RunEventType.TOOL_CALL,
+    _SSE_TOOL_CALLED: RunEventType.TOOL_CALL,
     "session.tool.success": RunEventType.TOOL_RESULT,
-    "session.tool.failed": RunEventType.TOOL_RESULT,
+    _SSE_TOOL_FAILED: RunEventType.TOOL_RESULT,
     "session.execution.failed": RunEventType.ERROR,
     "text": RunEventType.TEXT,
     "session.text.ended": RunEventType.TEXT,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class ToolFacts:
+    """What a tool event says about the call, read from the untruncated parse so a long
+    payload never loses it. Transient: it feeds `ansina.opencode.progress.RunProgress`
+    and is never persisted or written to telemetry, which is why the arguments appear
+    only as a hash (enough to tell "the same call again" without keeping them).
+
+    The server splits one call across events: `session.tool.input.started` carries the
+    `name`, `session.tool.called` the `args_hash`, and `session.tool.success|failed`
+    only the `call_id`. The CLI's single `tool_use` line carries all of them. A field a
+    given event does not carry is `None`.
+    """
+
+    call_id: str | None = None
+    name: str | None = None
+    args_hash: str | None = None
+    failed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +123,7 @@ class RunEvent:
     payload: str
     sequence: int
     session_id: str | None = None
+    tool: ToolFacts | None = None
 
 
 class RunStatus(StrEnum):
@@ -229,6 +261,42 @@ def tally(event: RunEvent) -> tuple[int, int]:
     return int(called), int(denied)
 
 
+def _non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _args_hash(arguments: object) -> str | None:
+    """A short digest of a call's arguments, `None` when the event carried none. Key
+    order and whitespace do not change it, so the same call hashes the same.
+    """
+    if arguments is None:
+        return None
+    canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _tool_facts(raw_type: str, parsed: Mapping[str, object]) -> ToolFacts | None:
+    """The `ToolFacts` of a tool event on either path, `None` for anything else."""
+    if raw_type == _CLI_TOOL_RAW_TYPE:
+        part = _as_dict(parsed.get("part"))
+        state = _as_dict(part.get("state"))
+        return ToolFacts(
+            call_id=_non_empty_str(part.get("id")),
+            name=_non_empty_str(part.get("tool")),
+            args_hash=_args_hash(state.get("input")),
+            failed=state.get("status") == "error",
+        )
+    if raw_type not in _SSE_TOOL_RAW_TYPES:
+        return None
+    data = _as_dict(parsed.get("data"))
+    return ToolFacts(
+        call_id=_non_empty_str(data.get("id")),
+        name=_non_empty_str(data.get("name")),
+        args_hash=_args_hash(data.get("input")),
+        failed=raw_type == _SSE_TOOL_FAILED,
+    )
+
+
 def _session_id_of(parsed: dict[str, object]) -> str | None:
     """The OpenCode session a server event belongs to: `data.sessionID`, the field
     `OpencodeHttpRunner` itself filters on (pinned by `sse_*.txt`). Read from the
@@ -280,4 +348,5 @@ def parse_run_event(
         payload=payload,
         sequence=sequence,
         session_id=_session_id_of(parsed),
+        tool=_tool_facts(raw_type, parsed),
     )

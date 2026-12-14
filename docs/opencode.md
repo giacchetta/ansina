@@ -501,8 +501,9 @@ handler at all), composed alongside `JournalDecisionHandler`/
 - **`compact`** — compacts the run's session on the supervised server
   (`POST /api/session/{id}/compact`, then a wait for the compaction to finish). It is
   `applied` when the compaction completes, `error` (with the reason) when it fails or
-  times out, and `declined` for a run that has no session. The policy never selects it
-  today (no signal reports context pressure); the end of the working day uses the same
+  times out, and `declined` for a run that has no session. The policy selects it only
+  for a run past its soft time limit that was already nudged and has made at least
+  `opencode_compact_min_tool_calls` tool calls; the end of the working day uses the same
   call (see "End of day" below).
 - **`pause_intake`** — calls the exact same `OpencodeRunService.pause_intake()`
   method `POST /opencode/intake/pause` does.
@@ -518,6 +519,21 @@ issue #78's `OpencodeStateSource` already reports), bounded by three budgets
 `opencode_max_interventions_per_hour`) so no feedback loop can amplify. The
 Heart's own model output is consumed only as "act / don't act"
 (`TickDecision.ACT`) — never as the action or the target run id.
+
+The ladder also reacts to the progress signals the Heart sees (`OpencodeStateSource`):
+
+| Signal | Action |
+|---|---|
+| Stuck loop (identical tool call repeated `opencode_stuck_loop_repeats` times in a row) | `nudge` once per run; `escalate_to_brain` if it persists |
+| Repeated tool failure (`opencode_tool_failure_repeats` within `opencode_tool_failure_window_seconds`) | `escalate_to_brain` once (a retry would repeat it) |
+| Over the soft limit (`opencode_run_soft_limit_seconds`) | `nudge` once; then `compact` once if the run has made `opencode_compact_min_tool_calls` calls; never cancel |
+| Agenda runs that succeeded with no edits | `escalate_to_brain` as a report, once per rise of the count; never an automatic retry |
+
+The cooldown, the hourly ceiling and the per-run "once" rule all still apply, and when
+two signals fire the less disruptive action goes first. An `escalate_to_brain` carries
+only a code-generated summary (signal name, run id, count, elapsed seconds): no
+transcript, no tick prompt, no model text. While `[heart.tick] escalate_to_brain` is
+off, an escalation is journaled as declined and calls nothing.
 
 Every attempt — applied, declined, or errored — is journaled as a
 second `heart_journal` row (sharing the triggering tick's `tick_number`,
@@ -630,7 +646,7 @@ agenda_start = true
 - **When every gate is open** the handler sends `kickoff_prompt` when today has no
   session yet, else `continue_prompt`, as a run in the daily session, recorded as
   `origin = "agenda"` (runs through the API are `manual`, a Heart retry or nudge is
-  `intervention`; `GET /opencode/runs` shows it).
+  `intervention`, the end-of-day handoff run is `handoff`; `GET /opencode/runs` shows it).
 - **What the Heart sees** (`agenda_state` in its snapshot): whether the window is
   open, whether the executor is idle or busy, whether today's session started, how
   many of the day's runs are used, and how long ago the last run ended and how it
@@ -668,7 +684,7 @@ never blocked by them.
 
 **Telemetry for a day.** Each run's `submitted` line in the `kind=opencode/` stream
 says who started it (`origin`: `manual`, `intervention` or `agenda`; the handoff is
-`agenda`). Every close writes one `day_close` line: `compacted` or `closed`, the reason,
+`agenda` here, though `GET /opencode/runs` lists it as `handoff`). Every close writes one `day_close` line: `compacted` or `closed`, the reason,
 the handoff run's id and how long the compaction took. A run's lines name the session it
 ran in once it is known, so a fork's `submitted` line carries yesterday's session and
 its events carry the new one. Together these answer "did the day close, how, and did
